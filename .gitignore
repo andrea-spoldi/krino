@@ -1,4 +1,18 @@
+# Rust build output
 /target
+
+# SQLite request logs (may contain prompt text with --log-prompts)
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
+
+# macOS
+.DS_Store
+._*
+
+# Editors
+.idea/
+.vscode/
+*.swp
+*~
