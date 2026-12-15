@@ -33,7 +33,18 @@ pub struct LogRecord {
     pub transport_error: Option<String>,
     pub features: Option<RequestFeatures>,
     /// Shadow routing decision (what the router would have chosen).
-    pub shadow: Option<Decision>,
+    /// Routing decision (shadow: logged only; active: applied).
+    pub decision: Option<Decision>,
+    /// "shadow" or "active" when a decision was computed.
+    pub routing_mode: Option<String>,
+    /// Model of the request actually sent upstream (last attempt), active mode.
+    pub routed_model: Option<String>,
+    /// Changes made to the request body (active mode).
+    pub adaptations: Vec<String>,
+    /// Fallback taken, e.g. "529:claude-opus-5-5->claude-sonnet-5-5".
+    pub fallback: Option<String>,
+    /// Upstream attempts made (1 without fallback).
+    pub attempts: u32,
     pub usage: Usage,
 }
 
@@ -119,6 +130,44 @@ impl Store {
     }
 }
 
+/// Reads the model a conversation was last served by, so the router can keep
+/// a conversation on the same model across restarts.
+pub struct SqliteHistory {
+    conn: std::sync::Mutex<Connection>,
+    ttl_ms: i64,
+}
+
+impl SqliteHistory {
+    pub fn open(path: &Path, ttl_minutes: u64) -> Result<Self> {
+        let conn = Store::open(path)?;
+        Ok(Self {
+            conn: std::sync::Mutex::new(conn),
+            ttl_ms: ttl_minutes as i64 * 60_000,
+        })
+    }
+}
+
+impl crate::routing::SessionHistory for SqliteHistory {
+    fn last_model(&self, session_key: &str) -> Option<String> {
+        let since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_millis() as i64
+            - self.ttl_ms;
+        let conn = self.conn.lock().ok()?;
+        conn.query_row(
+            "SELECT COALESCE(response_model, routed_model) FROM requests
+             WHERE session_key = ?1 AND routing_mode = 'active' AND status < 400
+               AND path = '/v1/messages' AND ts_ms >= ?2
+             ORDER BY ts_ms DESC LIMIT 1",
+            params![session_key, since],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+    }
+}
+
 #[derive(Clone)]
 pub struct StoreHandle {
     tx: mpsc::UnboundedSender<LogRecord>,
@@ -140,6 +189,12 @@ const ADDED_COLUMNS: &[(&str, &str)] = &[
     ("shadow_model", "TEXT"),
     ("shadow_thinking_budget", "INTEGER"),
     ("shadow_reason", "TEXT"),
+    ("routing_mode", "TEXT"),
+    ("decision_effort", "TEXT"),
+    ("routed_model", "TEXT"),
+    ("adaptations", "TEXT"),
+    ("fallback", "TEXT"),
+    ("attempts", "INTEGER"),
 ];
 
 fn migrate(conn: &Connection) -> Result<()> {
@@ -172,7 +227,7 @@ pub fn insert(conn: &Connection, r: &LogRecord) -> Result<()> {
         None => None,
     };
     let u = &r.usage;
-    let d = r.shadow.as_ref();
+    let d = r.decision.as_ref();
     conn.execute(
         r#"INSERT INTO requests (
             id, ts_ms, method, path, status, user_agent, auth_kind, anthropic_version, anthropic_beta,
@@ -182,8 +237,9 @@ pub fn insert(conn: &Connection, r: &LogRecord) -> Result<()> {
             client_user_hash, last_user_text, features_json,
             response_model, message_id, input_tokens, output_tokens, cache_creation_tokens,
             cache_read_tokens, stop_reason, error_type, error_message,
-            shadow_profile, shadow_rule, shadow_tier, shadow_model, shadow_thinking_budget, shadow_reason
-        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41,?42,?43,?44)"#,
+            shadow_profile, shadow_rule, shadow_tier, shadow_model, shadow_thinking_budget, shadow_reason,
+            routing_mode, decision_effort, routed_model, adaptations, fallback, attempts
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41,?42,?43,?44,?45,?46,?47,?48,?49,?50)"#,
         params![
             r.id,
             r.ts_ms,
@@ -227,8 +283,14 @@ pub fn insert(conn: &Connection, r: &LogRecord) -> Result<()> {
             d.map(|d| d.rule.clone()),
             d.map(|d| d.tier.clone()),
             d.map(|d| d.model.clone()),
-            d.and_then(|d| d.thinking_budget.map(|v| v as i64)),
+            None::<i64>,
             d.map(|d| d.reason.clone()),
+            r.routing_mode,
+            d.and_then(|d| d.effort.map(|e| e.as_str())),
+            r.routed_model,
+            (!r.adaptations.is_empty()).then(|| r.adaptations.join(",")),
+            r.fallback,
+            (r.attempts > 0).then_some(r.attempts as i64),
         ],
     )?;
     Ok(())

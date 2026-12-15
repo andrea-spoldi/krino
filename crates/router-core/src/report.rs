@@ -150,6 +150,25 @@ pub struct ShadowReport {
     pub shadow_cost_usd: Option<f64>,
 }
 
+/// Active routing outcome: what was actually done and what it saved.
+#[derive(Debug, Default, Serialize)]
+pub struct ActiveReport {
+    pub requests: i64,
+    /// Served by a model other than the one the client asked for.
+    pub rerouted: i64,
+    pub retries_after_400: i64,
+    pub fallbacks: i64,
+    /// requested -> served
+    pub matrix: Vec<MatrixRow>,
+    pub by_rule: Vec<CountRow>,
+    /// Kind of change made to request bodies (model, removed, thinking, effort, max_tokens).
+    pub adaptations: Vec<CountRow>,
+    pub priced_requests: i64,
+    pub actual_cost_usd: Option<f64>,
+    /// Same tokens priced at the requested model.
+    pub baseline_cost_usd: Option<f64>,
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct Report {
     pub since_ms: i64,
@@ -168,6 +187,7 @@ pub struct Report {
     pub top_sessions: Vec<SessionRow>,
     pub total_cost_usd: Option<f64>,
     pub shadow: Option<ShadowReport>,
+    pub active: Option<ActiveReport>,
 }
 
 fn counts(conn: &Connection, sql: &str, since: i64) -> Result<Vec<CountRow>> {
@@ -302,6 +322,7 @@ pub fn build(conn: &Connection, since_ms: i64, pricing: Option<&Pricing>) -> Res
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     rep.shadow = shadow(conn, since_ms, pricing)?;
+    rep.active = active(conn, since_ms, pricing)?;
     Ok(rep)
 }
 
@@ -323,6 +344,7 @@ fn shadow(
                 COALESCE(cache_creation_tokens,0), COALESCE(cache_read_tokens,0)
          FROM requests
          WHERE ts_ms >= ?1 AND path = '/v1/messages' AND shadow_model IS NOT NULL AND status < 400
+               AND (routing_mode IS NULL OR routing_mode = 'shadow')
          ORDER BY COALESCE(session_key, id), ts_ms",
     )?;
     type Row = (String, String, String, String, i64, i64, i64, i64);
@@ -395,6 +417,116 @@ fn shadow(
     if out.priced_requests > 0 {
         out.actual_cost_usd = Some(actual_cost);
         out.shadow_cost_usd = Some(shadow_cost);
+    }
+    Ok(Some(out))
+}
+
+/// Summarizes requests served in active mode. The baseline prices the same
+/// tokens at the model the client asked for (a `router/*` request has no
+/// baseline and is left out of the cost comparison).
+fn active(
+    conn: &Connection,
+    since_ms: i64,
+    pricing: Option<&Pricing>,
+) -> Result<Option<ActiveReport>> {
+    let mut stmt = conn.prepare(
+        "SELECT COALESCE(requested_model, '(unknown)'),
+                COALESCE(response_model, routed_model, '(unknown)'),
+                COALESCE(shadow_rule, '?'), adaptations, fallback,
+                COALESCE(input_tokens,0), COALESCE(output_tokens,0),
+                COALESCE(cache_creation_tokens,0), COALESCE(cache_read_tokens,0)
+         FROM requests
+         WHERE ts_ms >= ?1 AND path = '/v1/messages' AND routing_mode = 'active' AND status < 400",
+    )?;
+    type Row = (
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        i64,
+        i64,
+        i64,
+        i64,
+    );
+    let rows: Vec<Row> = stmt
+        .query_map(params![since_ms], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let mut out = ActiveReport::default();
+    let mut matrix: BTreeMap<(String, String), i64> = BTreeMap::new();
+    let mut rules: BTreeMap<String, i64> = BTreeMap::new();
+    let mut kinds: BTreeMap<String, i64> = BTreeMap::new();
+    let (mut actual_cost, mut baseline_cost) = (0.0, 0.0);
+    for (requested, served, rule, adaptations, fallback, inp, outp, cw, cr) in rows {
+        out.requests += 1;
+        if served != requested {
+            out.rerouted += 1;
+        }
+        if let Some(fb) = &fallback {
+            for step in fb.split(';') {
+                if step.starts_with("400") {
+                    out.retries_after_400 += 1;
+                } else {
+                    out.fallbacks += 1;
+                }
+            }
+        }
+        for a in adaptations.iter().flat_map(|a| a.split(',')) {
+            let kind = a.split(':').next().unwrap_or(a).to_string();
+            *kinds.entry(kind).or_default() += 1;
+        }
+        *matrix
+            .entry((requested.clone(), served.clone()))
+            .or_default() += 1;
+        *rules.entry(rule).or_default() += 1;
+        if let Some(p) = pricing {
+            if let (Some(a), Some(b)) = (
+                p.cost(&served, inp, outp, cw, cr),
+                p.cost(&requested, inp, outp, cw, cr),
+            ) {
+                out.priced_requests += 1;
+                actual_cost += a;
+                baseline_cost += b;
+            }
+        }
+    }
+    out.matrix = matrix
+        .into_iter()
+        .map(|((actual, shadow), count)| MatrixRow {
+            actual,
+            shadow,
+            count,
+        })
+        .collect();
+    out.matrix.sort_by_key(|m| std::cmp::Reverse(m.count));
+    let to_rows = |m: BTreeMap<String, i64>| {
+        let mut v: Vec<CountRow> = m
+            .into_iter()
+            .map(|(key, count)| CountRow { key, count })
+            .collect();
+        v.sort_by_key(|r| std::cmp::Reverse(r.count));
+        v
+    };
+    out.by_rule = to_rows(rules);
+    out.adaptations = to_rows(kinds);
+    if out.priced_requests > 0 {
+        out.actual_cost_usd = Some(actual_cost);
+        out.baseline_cost_usd = Some(baseline_cost);
     }
     Ok(Some(out))
 }
@@ -481,6 +613,52 @@ pub fn render(rep: &Report) -> String {
             "{}  reqs={:<5} models={} tokens={:<10} span={:.1}min",
             srow.session_key, srow.requests, srow.models, srow.total_tokens, mins
         );
+    }
+    if let Some(a) = &rep.active {
+        let _ = writeln!(o, "\n-- active routing --");
+        let _ = writeln!(
+            o,
+            "requests: {}   served by another model: {} ({:.0}%)   retries after 400: {}   fallbacks: {}",
+            a.requests,
+            a.rerouted,
+            100.0 * a.rerouted as f64 / a.requests.max(1) as f64,
+            a.retries_after_400,
+            a.fallbacks
+        );
+        match (a.actual_cost_usd, a.baseline_cost_usd) {
+            (Some(act), Some(base)) => {
+                let delta = if base > 0.0 {
+                    (act - base) / base * 100.0
+                } else {
+                    0.0
+                };
+                let _ = writeln!(
+                    o,
+                    "cost on {} priced requests: actual ${act:.4}  on requested models ${base:.4}  ({delta:+.1}%)",
+                    a.priced_requests
+                );
+            }
+            _ => {
+                let _ = writeln!(
+                    o,
+                    "cost: add prices to router.yaml (models.*.price) or pass --pricing"
+                );
+            }
+        }
+        let _ = writeln!(o, "requested -> served:");
+        for m in &a.matrix {
+            let _ = writeln!(o, "{:>6}  {} -> {}", m.count, m.actual, m.shadow);
+        }
+        let _ = writeln!(o, "by rule:");
+        for r in &a.by_rule {
+            let _ = writeln!(o, "{:>6}  {}", r.count, r.key);
+        }
+        if !a.adaptations.is_empty() {
+            let _ = writeln!(o, "request changes:");
+            for r in &a.adaptations {
+                let _ = writeln!(o, "{:>6}  {}", r.count, r.key);
+            }
+        }
     }
     if let Some(sh) = &rep.shadow {
         let _ = writeln!(o, "\n-- shadow routing --");

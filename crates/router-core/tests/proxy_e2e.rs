@@ -10,6 +10,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::StreamExt;
+use router_core::config::RoutingMode;
 use router_core::{build_router, AppState, ProxyConfig, Store};
 use serde_json::{json, Value};
 
@@ -33,6 +34,28 @@ async fn fake_messages(State(seen): State<Seen>, req: Request) -> Response {
         .unwrap()
         .push((parts.headers.clone(), body.clone()));
     let v: Value = serde_json::from_slice(&body).unwrap();
+
+    // Test hooks: fail when the request reaches a given model.
+    if v["model"].is_string() && v["force_400_on"] == v["model"] {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"type":"error","error":{"type":"invalid_request_error","message":"not supported for this model"}})),
+        )
+            .into_response();
+    }
+    let overloaded = v["overload_on"] == v["model"]
+        || v["overload_on"]
+            .as_array()
+            .is_some_and(|a| a.contains(&v["model"]));
+    if v["model"].is_string() && overloaded {
+        return (
+            StatusCode::from_u16(529).unwrap(),
+            Json(
+                json!({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}),
+            ),
+        )
+            .into_response();
+    }
 
     if v["stream"].as_bool() == Some(true) {
         let slow = v["model"] == "slow";
@@ -95,10 +118,10 @@ struct Harness {
 }
 
 async fn harness() -> Harness {
-    harness_with(None).await
+    harness_with(None, RoutingMode::Observe).await
 }
 
-async fn harness_with(engine: Option<router_core::routing::Engine>) -> Harness {
+async fn harness_with(engine: Option<router_core::routing::Engine>, mode: RoutingMode) -> Harness {
     let seen = Seen::default();
     let upstream = spawn(
         Router::new()
@@ -114,6 +137,7 @@ async fn harness_with(engine: Option<router_core::routing::Engine>) -> Harness {
         upstream,
         db_path: db.clone(),
         log_prompts: false,
+        mode,
         ..Default::default()
     };
     let store = Store::spawn_writer(&db).unwrap();
@@ -367,7 +391,7 @@ fn example_engine() -> router_core::routing::Engine {
 
 #[tokio::test]
 async fn shadow_mode_logs_decision_but_forwards_unchanged() {
-    let h = harness_with(Some(example_engine())).await;
+    let h = harness_with(Some(example_engine()), RoutingMode::Shadow).await;
     let body = r#"{"model":"claude-opus-5-5","max_tokens":2000,"stream":true,"tools":[{"name":"t","input_schema":{"type":"object"}}],
         "system":"sys","messages":[{"role":"user","content":"Spiega cosa fa la funzione parse_config"}]}"#;
     let r = h
@@ -413,7 +437,7 @@ async fn shadow_mode_logs_decision_but_forwards_unchanged() {
 
 #[tokio::test]
 async fn shadow_mode_rejects_router_models() {
-    let h = harness_with(Some(example_engine())).await;
+    let h = harness_with(Some(example_engine()), RoutingMode::Shadow).await;
     let r = h
         .client
         .post(format!("{}/v1/messages", h.proxy))
@@ -496,4 +520,289 @@ fn shadow_cost_includes_session_switch_penalty() {
     assert_eq!(sh.actual_cost_usd, Some(30.0)); // 3 x 1M cache reads at $10
                                                 // haiku 1 + haiku 1 + sonnet re-writing the 1M cache at $50
     assert_eq!(sh.shadow_cost_usd, Some(52.0));
+}
+
+// ---------------------------------------------------------------- active mode
+
+async fn active() -> Harness {
+    harness_with(Some(example_engine()), RoutingMode::Active).await
+}
+
+fn seen_models(h: &Harness) -> Vec<String> {
+    h.seen
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, b)| {
+            serde_json::from_slice::<Value>(b).unwrap()["model"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect()
+}
+
+async fn active_row(h: &Harness) -> Value {
+    let conn = Store::open(&h.db).unwrap();
+    for _ in 0..100 {
+        let row = conn.query_row(
+            "SELECT routing_mode, routed_model, adaptations, fallback, attempts, shadow_rule, status
+             FROM requests WHERE path = '/v1/messages' ORDER BY ts_ms DESC LIMIT 1",
+            [],
+            |r| {
+                Ok(json!({
+                    "mode": r.get::<_, Option<String>>(0)?,
+                    "routed": r.get::<_, Option<String>>(1)?,
+                    "adaptations": r.get::<_, Option<String>>(2)?,
+                    "fallback": r.get::<_, Option<String>>(3)?,
+                    "attempts": r.get::<_, Option<i64>>(4)?,
+                    "rule": r.get::<_, Option<String>>(5)?,
+                    "status": r.get::<_, i64>(6)?,
+                }))
+            },
+        );
+        if let Ok(v) = row {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("no active row");
+}
+
+const SIMPLE_Q: &str = r#"{"model":"claude-opus-5-5","max_tokens":2000,"zzz_future":{"k":1},"temperature":0.2,
+ "thinking":{"type":"disabled"},"system":"sys","tools":[{"name":"t","input_schema":{"type":"object"}}],
+ "messages":[{"role":"user","content":"Spiega cosa fa la funzione parse_config"}]}"#;
+
+#[tokio::test]
+async fn active_mode_rewrites_and_adapts_the_request() {
+    let h = active().await;
+    let r = h
+        .client
+        .post(format!("{}/v1/messages", h.proxy))
+        .body(SIMPLE_Q)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-llm-router-model"], "claude-haiku-5-5");
+    let _ = r.text().await.unwrap();
+
+    let sent: Value = serde_json::from_slice(&h.seen.0.lock().unwrap()[0].1).unwrap();
+    assert_eq!(sent["model"], "claude-haiku-5-5");
+    assert!(
+        sent.get("temperature").is_none(),
+        "Haiku 5.5 rejects sampling params"
+    );
+    assert_eq!(
+        sent["thinking"],
+        json!({"type": "disabled"}),
+        "Haiku 5.5 accepts disabled"
+    );
+    assert_eq!(
+        sent["zzz_future"],
+        json!({"k": 1}),
+        "unknown fields survive the rewrite"
+    );
+
+    let row = active_row(&h).await;
+    assert_eq!(row["mode"], "active");
+    assert_eq!(row["routed"], "claude-haiku-5-5");
+    assert_eq!(row["rule"], "domande-semplici");
+    assert_eq!(row["attempts"], 1);
+    let ad = row["adaptations"].as_str().unwrap();
+    assert!(
+        ad.contains("model:claude-opus-5-5->claude-haiku-5-5")
+            && ad.contains("removed:temperature"),
+        "{ad}"
+    );
+}
+
+#[tokio::test]
+async fn active_mode_keeps_unknown_conversations_byte_identical() {
+    let h = active().await;
+    let body = r#"{"model":"claude-opus-5-5","max_tokens":100,"system":"sys","messages":[
+        {"role":"user","content":"primo"},{"role":"assistant","content":"ok"},{"role":"user","content":"spiega"}]}"#;
+    let r = h
+        .client
+        .post(format!("{}/v1/messages", h.proxy))
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(h.seen.0.lock().unwrap()[0].1.as_ref(), body.as_bytes());
+    assert_eq!(active_row(&h).await["rule"], "conversation_in_progress");
+}
+
+#[tokio::test]
+async fn active_mode_retries_the_original_request_on_400() {
+    let h = active().await;
+    let body = SIMPLE_Q.replacen("{", r#"{"force_400_on":"claude-haiku-5-5","#, 1);
+    let r = h
+        .client
+        .post(format!("{}/v1/messages", h.proxy))
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "the retry must succeed");
+    assert_eq!(r.headers()["x-llm-router-model"], "claude-opus-5-5");
+    let _ = r.text().await;
+
+    assert_eq!(seen_models(&h), vec!["claude-haiku-5-5", "claude-opus-5-5"]);
+    assert_eq!(
+        h.seen.0.lock().unwrap()[1].1.as_ref(),
+        body.as_bytes(),
+        "retry sends the client's original bytes"
+    );
+    let row = active_row(&h).await;
+    assert_eq!(row["attempts"], 2);
+    assert!(row["fallback"]
+        .as_str()
+        .unwrap()
+        .starts_with("400(invalid_request_error):claude-haiku-5-5->claude-opus-5-5"));
+}
+
+#[tokio::test]
+async fn active_mode_falls_back_when_overloaded() {
+    let h = active().await;
+    let body = SIMPLE_Q.replacen("{", r#"{"overload_on":"claude-haiku-5-5","#, 1);
+    let r = h
+        .client
+        .post(format!("{}/v1/messages", h.proxy))
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let _ = r.text().await;
+    assert_eq!(
+        seen_models(&h),
+        vec!["claude-haiku-5-5", "claude-sonnet-5-5"]
+    );
+    let row = active_row(&h).await;
+    assert_eq!(row["routed"], "claude-sonnet-5-5");
+    assert!(row["fallback"]
+        .as_str()
+        .unwrap()
+        .starts_with("529(overloaded_error)"));
+}
+
+#[tokio::test]
+async fn active_mode_gives_up_after_max_attempts() {
+    let h = active().await;
+    let all = r#"{"overload_on":["claude-haiku-5-5","claude-sonnet-5-5","claude-opus-5-5"],"#;
+    let r = h
+        .client
+        .post(format!("{}/v1/messages", h.proxy))
+        .body(SIMPLE_Q.replacen("{", all, 1))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status().as_u16(),
+        529,
+        "the last upstream error reaches the client"
+    );
+    let err: Value = r.json().await.unwrap();
+    assert_eq!(err["error"]["type"], "overloaded_error");
+    assert_eq!(
+        seen_models(&h),
+        vec!["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]
+    );
+    assert_eq!(active_row(&h).await["attempts"], 3);
+}
+
+#[tokio::test]
+async fn active_mode_serves_router_profiles() {
+    let h = active().await;
+    let models: Value = h
+        .client
+        .get(format!("{}/v1/models", h.proxy))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ids: Vec<&str> = models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        &ids[..3],
+        &["router/bilanciato", "router/qualita", "router/risparmio"]
+    );
+    assert!(
+        ids.contains(&"claude-haiku-5-5"),
+        "upstream models are kept"
+    );
+
+    let one = h
+        .client
+        .get(format!("{}/v1/models/router/risparmio", h.proxy))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(one.status(), 200);
+    let missing = h
+        .client
+        .get(format!("{}/v1/models/router/nope", h.proxy))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+
+    // router/* requests are routed to a concrete model, count_tokens included.
+    let r = h
+        .client
+        .post(format!("{}/v1/messages", h.proxy))
+        .body(r#"{"model":"router/qualita","max_tokens":10,"messages":[{"role":"user","content":"ciao"}]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let _ = r.text().await;
+    let c = h
+        .client
+        .post(format!("{}/v1/messages/count_tokens", h.proxy))
+        .body(r#"{"model":"router/risparmio","messages":[{"role":"user","content":"ciao"}]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(c.status(), 200);
+    assert_eq!(seen_models(&h), vec!["claude-opus-5-5", "claude-haiku-5-5"]);
+}
+
+#[tokio::test]
+async fn active_report_compares_with_requested_models() {
+    let h = active().await;
+    let r = h
+        .client
+        .post(format!("{}/v1/messages", h.proxy))
+        .body(SIMPLE_Q)
+        .send()
+        .await
+        .unwrap();
+    let _ = r.text().await;
+    let _ = active_row(&h).await;
+    let conn = Store::open(&h.db).unwrap();
+    let pricing: router_core::report::Pricing =
+        serde_json::from_str(include_str!("../../../pricing.example.json")).unwrap();
+    let rep = router_core::report::build(&conn, 0, Some(&pricing)).unwrap();
+    assert!(
+        rep.shadow.is_none(),
+        "active rows must not show up as shadow decisions"
+    );
+    let a = rep.active.as_ref().unwrap();
+    assert_eq!((a.requests, a.rerouted), (1, 1));
+    // The fake upstream reports 11 input / 3 output tokens on haiku.
+    let expected_actual = (11.0 * 0.10 + 3.0 * 0.50) / 1e6;
+    let expected_base = (11.0 * 4.0 + 3.0 * 20.0) / 1e6;
+    assert!((a.actual_cost_usd.unwrap() - expected_actual).abs() < 1e-12);
+    assert!((a.baseline_cost_usd.unwrap() - expected_base).abs() < 1e-12);
+    assert!(router_core::report::render(&rep).contains("-- active routing --"));
 }

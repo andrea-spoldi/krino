@@ -3,9 +3,11 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
+use router_core::config::RoutingMode;
 use router_core::report::{self, Pricing};
 use router_core::router_config::RouterConfig;
 use router_core::routing::Engine;
+use router_core::store::SqliteHistory;
 use router_core::{build_router, features, AppState, ProxyConfig, Store};
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -14,6 +16,18 @@ enum Mode {
     Observe,
     /// Also compute and log what the router would choose (not applied).
     Shadow,
+    /// Apply the router's decisions: rewrite the model, fall back on errors.
+    Active,
+}
+
+impl From<Mode> for RoutingMode {
+    fn from(m: Mode) -> Self {
+        match m {
+            Mode::Observe => RoutingMode::Observe,
+            Mode::Shadow => RoutingMode::Shadow,
+            Mode::Active => RoutingMode::Active,
+        }
+    }
 }
 
 #[derive(Parser)]
@@ -50,10 +64,10 @@ enum Cmd {
         /// Allow listening on a non-loopback address.
         #[arg(long)]
         allow_remote: bool,
-        /// observe = log only; shadow = also log the router's decision.
+        /// observe = log only; shadow = log the router's decision; active = apply it.
         #[arg(long, env = "LLM_ROUTER_MODE", value_enum, default_value_t = Mode::Observe)]
         mode: Mode,
-        /// Router config (required in shadow mode).
+        /// Router config (required in shadow and active mode).
         #[arg(long, env = "LLM_ROUTER_CONFIG")]
         config: Option<PathBuf>,
     },
@@ -115,23 +129,34 @@ async fn main() -> Result<()> {
                 upstream: upstream.trim_end_matches('/').to_string(),
                 db_path: db,
                 log_prompts,
+                mode: mode.into(),
                 ..Default::default()
             };
             let engine = match (mode, config) {
                 (Mode::Observe, _) => None,
-                (Mode::Shadow, Some(path)) => {
+                (_, Some(path)) => {
                     let rc = RouterConfig::load(&path)?;
-                    tracing::info!(config = %path.display(), default_profile = %rc.default_profile, "shadow routing enabled");
-                    Some(Engine::new(rc)?)
+                    let ttl = rc.session.ttl_minutes;
+                    tracing::info!(
+                        config = %path.display(), default_profile = %rc.default_profile,
+                        mode = cfg.mode.as_str(), "routing enabled"
+                    );
+                    let engine = Engine::new(rc)?;
+                    Some(if mode == Mode::Active {
+                        // Keeps conversations on their model across restarts.
+                        engine.with_history(Box::new(SqliteHistory::open(&cfg.db_path, ttl)?))
+                    } else {
+                        engine
+                    })
                 }
-                (Mode::Shadow, None) => bail!("--mode shadow needs --config <router.yaml>"),
+                (_, None) => bail!("--mode {} needs --config <router.yaml>", cfg.mode.as_str()),
             };
             let store = Store::spawn_writer(&cfg.db_path)?;
             let app = build_router(AppState::new(cfg.clone(), store, engine)?);
             let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
             tracing::info!(
                 listen = %cfg.listen, upstream = %cfg.upstream, db = %cfg.db_path.display(),
-                log_prompts = cfg.log_prompts, "llm-router observing"
+                log_prompts = cfg.log_prompts, mode = cfg.mode.as_str(), "llm-router listening"
             );
             tracing::info!(
                 "point Claude Code at it: export ANTHROPIC_BASE_URL=http://{}",

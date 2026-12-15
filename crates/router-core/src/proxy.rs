@@ -1,9 +1,16 @@
-//! Transparent pass-through proxy.
+//! The proxy.
 //!
-//! The request body is forwarded exactly as received (no re-serialization), so
-//! unknown or new fields and beta features reach Anthropic untouched. The
-//! response is streamed back chunk by chunk while a copy of each chunk feeds
-//! the usage parser ("tee").
+//! - observe / shadow: the request body is forwarded exactly as received (no
+//!   re-serialization), so unknown fields and beta features reach Anthropic
+//!   untouched.
+//! - active: `/v1/messages` and `/v1/messages/count_tokens` are rewritten for
+//!   the model the router picked (see `adapt`), with a safety net: a 400 on a
+//!   rewritten request is retried as the client sent it, and 429 / 5xx / 529
+//!   fall back to the model's `fallback_to` chain. Retries only happen before
+//!   any byte has been sent to the client.
+//!
+//! In every mode the response is streamed back chunk by chunk while a copy of
+//! each chunk feeds the usage parser ("tee").
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -12,7 +19,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{to_bytes, Body};
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -20,14 +27,18 @@ use bytes::Bytes;
 use futures::Stream;
 use serde_json::{json, Value};
 
-use crate::config::ProxyConfig;
+use crate::adapt;
+use crate::config::{ProxyConfig, RoutingMode};
 use crate::features;
-use crate::routing::{Engine, ROUTER_PREFIX};
+use crate::routing::{Decision, Engine, ROUTER_PREFIX};
 use crate::store::{LogRecord, StoreHandle};
 use crate::usage::{SseUsageParser, Usage};
 
 /// Cap on the copy of a non-streaming response kept for usage parsing.
 const MAX_JSON_COPY: usize = 16 * 1024 * 1024;
+
+/// Upstream statuses that trigger the fallback chain in active mode.
+const FALLBACK_STATUSES: [u16; 6] = [429, 500, 502, 503, 504, 529];
 
 #[derive(Clone)]
 pub struct AppState {
@@ -38,7 +49,7 @@ struct Inner {
     cfg: ProxyConfig,
     http: reqwest::Client,
     store: StoreHandle,
-    /// Present in shadow mode: decisions are computed and logged, not applied.
+    /// Required in shadow and active mode.
     engine: Option<Engine>,
 }
 
@@ -48,6 +59,9 @@ impl AppState {
         store: StoreHandle,
         engine: Option<Engine>,
     ) -> anyhow::Result<Self> {
+        if cfg.mode != RoutingMode::Observe && engine.is_none() {
+            anyhow::bail!("{} mode needs a router config", cfg.mode.as_str());
+        }
         let http = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(15))
             // No overall timeout: long streams are normal.
@@ -63,6 +77,16 @@ impl AppState {
     }
 }
 
+impl Inner {
+    /// The engine, when decisions are computed in the current mode.
+    fn engine(&self) -> Option<&Engine> {
+        match self.cfg.mode {
+            RoutingMode::Observe => None,
+            _ => self.engine.as_ref(),
+        }
+    }
+}
+
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/_router/health", get(health))
@@ -71,12 +95,9 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 async fn health(State(s): State<AppState>) -> Json<Value> {
-    let mode = if s.inner.engine.is_some() {
-        "shadow"
-    } else {
-        "observe"
-    };
-    Json(json!({"status": "ok", "mode": mode, "upstream": s.inner.cfg.upstream}))
+    Json(
+        json!({"status": "ok", "mode": s.inner.cfg.mode.as_str(), "upstream": s.inner.cfg.upstream}),
+    )
 }
 
 /// Hop-by-hop headers (RFC 9110 §7.6.1) plus those we must recompute.
@@ -130,6 +151,23 @@ fn anthropic_error(status: StatusCode, kind: &str, message: &str) -> Response {
         .into_response()
 }
 
+fn router_model_entry(profile: &str) -> Value {
+    json!({
+        "type": "model",
+        "id": format!("{ROUTER_PREFIX}{profile}"),
+        "display_name": format!("Router: {profile}"),
+        "created_at": "2026-12-15T00:00:00Z"
+    })
+}
+
+/// One planned upstream call.
+#[derive(Clone)]
+struct Attempt {
+    body: Bytes,
+    model: String,
+    changes: Vec<String>,
+}
+
 async fn forward(State(state): State<AppState>, req: Request) -> Response {
     let s = &state.inner;
     let started = Instant::now();
@@ -153,34 +191,15 @@ async fn forward(State(state): State<AppState>, req: Request) -> Response {
         .map(|p| p.as_str().to_string())
         .unwrap_or_else(|| path.clone());
 
-    // Features only for Messages endpoints; everything else is just logged.
-    let feats = if path.starts_with("/v1/messages") && !body.is_empty() {
-        serde_json::from_slice::<Value>(&body)
-            .ok()
-            .map(|v| features::extract(&v, s.cfg.log_prompts))
-    } else {
-        None
-    };
-
-    // Shadow routing: compute what the router would choose, but forward unchanged.
-    let shadow = match (&s.engine, &feats) {
-        (Some(engine), Some(f))
-            if parts.method == axum::http::Method::POST && path == "/v1/messages" =>
-        {
-            if f.model
-                .as_deref()
-                .is_some_and(|m| m.starts_with(ROUTER_PREFIX))
-            {
-                return anthropic_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    "router/* models are only served in active mode; in shadow mode use a concrete model",
-                );
-            }
-            Some(engine.decide(f))
+    // Forward headers untouched, except hop-by-hop ones and accept-encoding:
+    // asking upstream for identity encoding keeps the SSE stream parseable.
+    let mut fwd_headers = HeaderMap::new();
+    for (name, value) in parts.headers.iter() {
+        if is_hop_by_hop(name) || name == header::ACCEPT_ENCODING {
+            continue;
         }
-        _ => None,
-    };
+        fwd_headers.append(name.clone(), value.clone());
+    }
 
     let mut rec = LogRecord {
         id: uuid::Uuid::new_v4().to_string(),
@@ -192,46 +211,193 @@ async fn forward(State(state): State<AppState>, req: Request) -> Response {
         anthropic_version: header_str(&parts.headers, "anthropic-version"),
         anthropic_beta: header_str(&parts.headers, "anthropic-beta"),
         request_bytes: body.len() as u64,
-        features: feats,
-        shadow,
         ..Default::default()
     };
 
-    // Forward headers untouched, except hop-by-hop ones and accept-encoding:
-    // asking upstream for identity encoding keeps the SSE stream parseable.
-    let mut fwd_headers = HeaderMap::new();
-    for (name, value) in parts.headers.iter() {
-        if is_hop_by_hop(name) || name == header::ACCEPT_ENCODING {
-            continue;
+    let active = s.cfg.mode == RoutingMode::Active;
+    if active && parts.method == Method::GET {
+        if let Some(p) = path
+            .strip_prefix("/v1/models/")
+            .and_then(|r| r.strip_prefix(ROUTER_PREFIX))
+        {
+            let engine = s.engine.as_ref().expect("active mode has an engine");
+            return if engine.config().profiles.contains_key(p) {
+                Json(router_model_entry(p)).into_response()
+            } else {
+                anthropic_error(
+                    StatusCode::NOT_FOUND,
+                    "not_found_error",
+                    "unknown router profile",
+                )
+            };
         }
-        fwd_headers.append(name.clone(), value.clone());
     }
 
-    let url = format!("{}{}", s.cfg.upstream, path_and_query);
-    let upstream = s
-        .http
-        .request(parts.method.clone(), &url)
-        .headers(fwd_headers)
-        .body(body)
-        .send()
-        .await;
-
-    let upstream = match upstream {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::warn!(error = %e, %url, "upstream request failed");
-            rec.status = 502;
-            rec.total_ms = Some(started.elapsed().as_millis() as i64);
-            rec.transport_error = Some(e.to_string());
-            log_line(&rec);
-            s.store.log(rec);
-            return anthropic_error(
-                StatusCode::BAD_GATEWAY,
-                "api_error",
-                "llm-router could not reach the upstream API",
-            );
-        }
+    // Features only for Messages endpoints; everything else is just logged.
+    let is_messages = parts.method == Method::POST && path == "/v1/messages";
+    let is_count = parts.method == Method::POST && path == "/v1/messages/count_tokens";
+    let feats = if (is_messages || is_count) && !body.is_empty() {
+        serde_json::from_slice::<Value>(&body)
+            .ok()
+            .map(|v| features::extract(&v, s.cfg.log_prompts))
+    } else {
+        None
     };
+
+    // Routing decision.
+    let decision: Option<Decision> = match (s.engine(), &feats) {
+        (Some(engine), Some(f)) if is_messages || (is_count && active) => {
+            let router_model = f
+                .model
+                .as_deref()
+                .is_some_and(|m| m.starts_with(ROUTER_PREFIX));
+            if router_model && !active {
+                return anthropic_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "router/* models are only served in active mode; in shadow mode use a concrete model",
+                );
+            }
+            Some(if is_count {
+                engine.peek(f)
+            } else {
+                engine.decide(f)
+            })
+        }
+        _ => None,
+    };
+    rec.routing_mode = decision.as_ref().map(|_| s.cfg.mode.as_str().to_string());
+    let requested_model = feats
+        .as_ref()
+        .and_then(|f| f.model.clone())
+        .unwrap_or_default();
+
+    // Plan the first attempt.
+    let original = Attempt {
+        body: body.clone(),
+        model: requested_model.clone(),
+        changes: vec![],
+    };
+    let mut attempt = original.clone();
+    if active {
+        if let (Some(d), Some(engine)) = (&decision, s.engine.as_ref()) {
+            match adapt::rewrite(
+                &body,
+                &d.model,
+                engine.config().models.get(&d.model),
+                d.effort,
+            ) {
+                Ok(r) if !r.changes.is_empty() => {
+                    attempt = Attempt {
+                        body: Bytes::from(r.body),
+                        model: d.model.clone(),
+                        changes: r.changes,
+                    };
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "could not rewrite request; forwarding as is"),
+            }
+        }
+    }
+    rec.features = feats;
+    rec.decision = decision;
+
+    let url = format!("{}{}", s.cfg.upstream, path_and_query);
+    let send = |a: &Attempt| {
+        s.http
+            .request(parts.method.clone(), &url)
+            .headers(fwd_headers.clone())
+            .body(a.body.clone())
+            .send()
+    };
+
+    let mut tried_models: Vec<String> = vec![attempt.model.clone()];
+    let mut fallback_notes: Vec<String> = vec![];
+    let mut attempts = 0u32;
+    let upstream = loop {
+        attempts += 1;
+        let resp = match send(&attempt).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(error = %e, %url, "upstream request failed");
+                rec.status = 502;
+                rec.total_ms = Some(started.elapsed().as_millis() as i64);
+                rec.transport_error = Some(e.to_string());
+                rec.attempts = attempts;
+                rec.routed_model = active.then(|| attempt.model.clone());
+                log_line(&rec);
+                s.store.log(rec);
+                return anthropic_error(
+                    StatusCode::BAD_GATEWAY,
+                    "api_error",
+                    "llm-router could not reach the upstream API",
+                );
+            }
+        };
+        let status = resp.status().as_u16();
+        if !active || rec.decision.is_none() || attempts >= s.cfg.max_attempts {
+            break resp;
+        }
+        let engine = s.engine.as_ref().expect("active mode has an engine");
+
+        // A rewritten request rejected as invalid: retry as close as possible
+        // to what the client sent (model renamed only for router/* requests).
+        let next = if status == 400 && !attempt.changes.is_empty() {
+            let retry = if requested_model.starts_with(ROUTER_PREFIX) {
+                adapt::rewrite(&body, &attempt.model, None, None)
+                    .ok()
+                    .map(|r| Attempt {
+                        body: Bytes::from(r.body),
+                        model: attempt.model.clone(),
+                        changes: r.changes,
+                    })
+            } else {
+                Some(original.clone())
+            };
+            retry.filter(|r| r.body != attempt.body).map(|r| ("400", r))
+        } else if FALLBACK_STATUSES.contains(&status) {
+            engine
+                .config()
+                .models
+                .get(&attempt.model)
+                .and_then(|m| m.fallback_to.iter().find(|f| !tried_models.contains(f)))
+                .and_then(|fb| {
+                    adapt::rewrite(&body, fb, engine.config().models.get(fb), None)
+                        .ok()
+                        .map(|r| Attempt {
+                            body: Bytes::from(r.body),
+                            model: fb.clone(),
+                            changes: r.changes,
+                        })
+                })
+                .map(|a| (if status == 529 { "529" } else { "5xx/429" }, a))
+        } else {
+            None
+        };
+        let Some((why, next)) = next else { break resp };
+
+        let err_body = resp.bytes().await.unwrap_or_default();
+        let err = Usage::from_json_body(&err_body);
+        tracing::warn!(
+            status, error = ?err.error_type, message = ?err.error_message,
+            from = %attempt.model, to = %next.model, "retrying upstream request"
+        );
+        fallback_notes.push(format!(
+            "{why}({}):{}->{}",
+            err.error_type.as_deref().unwrap_or(&status.to_string()),
+            attempt.model,
+            next.model
+        ));
+        tried_models.push(next.model.clone());
+        attempt = next;
+    };
+
+    rec.attempts = attempts;
+    rec.routed_model = active
+        .then(|| attempt.model.clone())
+        .filter(|m| !m.is_empty());
+    rec.adaptations = attempt.changes.clone();
+    rec.fallback = (!fallback_notes.is_empty()).then(|| fallback_notes.join(";"));
 
     let status = upstream.status();
     rec.status = status.as_u16();
@@ -252,6 +418,52 @@ async fn forward(State(state): State<AppState>, req: Request) -> Response {
             HeaderName::from_static("x-llm-router-request-id"),
             HeaderValue::from_str(&rec.id).unwrap_or(HeaderValue::from_static("invalid")),
         );
+        if let Some(m) = rec
+            .routed_model
+            .as_deref()
+            .and_then(|m| HeaderValue::from_str(m).ok())
+        {
+            h.insert(HeaderName::from_static("x-llm-router-model"), m);
+        }
+    }
+
+    // Active mode: add router profiles to the first page of /v1/models, so
+    // clients that list models (e.g. Claude Code's /model picker) offer them.
+    let first_models_page = active
+        && parts.method == Method::GET
+        && path == "/v1/models"
+        && !path_and_query.contains("after_id")
+        && !path_and_query.contains("before_id");
+    if first_models_page && status.is_success() {
+        let raw = upstream.bytes().await.unwrap_or_default();
+        let engine = s.engine.as_ref().expect("active mode has an engine");
+        let out = match serde_json::from_slice::<Value>(&raw) {
+            Ok(mut v) => {
+                if let Some(data) = v.get_mut("data").and_then(Value::as_array_mut) {
+                    let entries: Vec<Value> = engine
+                        .config()
+                        .profiles
+                        .keys()
+                        .map(|p| router_model_entry(p))
+                        .collect();
+                    data.splice(0..0, entries);
+                }
+                serde_json::to_vec(&v).unwrap_or_else(|_| raw.to_vec())
+            }
+            Err(_) => raw.to_vec(),
+        };
+        rec.completed = true;
+        rec.response_bytes = out.len() as u64;
+        rec.total_ms = Some(started.elapsed().as_millis() as i64);
+        log_line(&rec);
+        s.store.log(rec);
+        return builder.body(Body::from(out)).unwrap_or_else(|_| {
+            anthropic_error(
+                StatusCode::BAD_GATEWAY,
+                "api_error",
+                "bad upstream response",
+            )
+        });
     }
 
     tracing::debug!(
@@ -287,10 +499,8 @@ fn log_line(r: &LogRecord) {
     let f = r.features.as_ref();
     let u = &r.usage;
     let opt = |v: Option<u64>| v.map(|n| n.to_string()).unwrap_or_else(|| "-".into());
-    let model = match (
-        f.and_then(|f| f.model.as_deref()),
-        u.response_model.as_deref(),
-    ) {
+    let requested = f.and_then(|f| f.model.as_deref());
+    let model = match (requested, u.response_model.as_deref()) {
         (Some(req), Some(resp)) if req != resp => format!("{req} -> {resp}"),
         (Some(m), _) | (None, Some(m)) => m.to_string(),
         (None, None) => "-".into(),
@@ -317,29 +527,36 @@ fn log_line(r: &LogRecord) {
                 .map(|e| format!(" transport_error=\"{e}\""))
         })
         .unwrap_or_default();
-    let shadow = r
-        .shadow
-        .as_ref()
-        .map(|d| {
-            let actual = u
-                .response_model
-                .as_deref()
-                .or(f.and_then(|f| f.model.as_deref()))
-                .unwrap_or("");
+    let routing = match (r.routing_mode.as_deref(), &r.decision) {
+        (Some("active"), Some(d)) => {
+            let routed = r.routed_model.as_deref().unwrap_or("-");
+            let mut s = if Some(routed) == requested {
+                format!(" routed== [{}]", d.rule)
+            } else {
+                format!(" routed={routed} [{}]", d.rule)
+            };
+            if let Some(fb) = &r.fallback {
+                s.push_str(&format!(" fallback={fb}"));
+            }
+            s
+        }
+        (Some(_), Some(d)) => {
+            let actual = u.response_model.as_deref().or(requested).unwrap_or("");
             if d.model == actual {
                 format!(" shadow== [{}]", d.rule)
             } else {
                 format!(" shadow={} [{}]", d.model, d.rule)
             }
-        })
-        .unwrap_or_default();
+        }
+        _ => String::new(),
+    };
     tracing::info!(
         "{} {} {} model={}{} in={} out={} cache_rd={} cache_wr={} ttfb={}ms total={}ms{}{}{}",
         r.method,
         r.path,
         r.status,
         model,
-        shadow,
+        routing,
         opt(u.input_tokens),
         opt(u.output_tokens),
         opt(u.cache_read_input_tokens),

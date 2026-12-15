@@ -4,9 +4,12 @@
 //! 1. profile: `router/<name>` in the model field, else `default_profile`
 //! 2. client model policy (honor / override / downgrade_only)
 //! 3. rules, first match wins, else the profile's default tier
-//! 4. constraints: context window and thinking support
+//! 4. constraints: context window, forced tool use
 //! 5. downgrade_only cap: never above the requested model
-//! 6. sticky session: keep the session's model; optionally escalate upward
+//! 6. session: a conversation keeps one model. The router chooses only at the
+//!    start of a conversation; later turns are pinned, and move up only when an
+//!    explicit rule (not the default tier) asks for a higher rank. A conversation already in progress that the
+//!    router has never seen keeps the client's model.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -15,7 +18,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use crate::features::RequestFeatures;
-use crate::router_config::{ClientModelPolicy, CompiledRule, ProfileSpec, RouterConfig};
+use crate::router_config::{ClientModelPolicy, CompiledRule, Effort, ProfileSpec, RouterConfig};
 
 pub const ROUTER_PREFIX: &str = "router/";
 
@@ -23,14 +26,22 @@ pub const ROUTER_PREFIX: &str = "router/";
 pub struct Decision {
     pub profile: String,
     /// Rule name, or a reserved reason: default, policy:honor, unknown_model,
-    /// sticky, sticky:escalated, capped:requested.
+    /// sticky, sticky:escalated:<rule>, capped:requested, constraint:kept_requested,
+    /// conversation_in_progress.
     pub rule: String,
     /// Tier name, or "-" when the requested model is kept as is.
     pub tier: String,
     pub model: String,
-    pub thinking_budget: Option<u64>,
+    /// Effort to set on the request (from the tier), if any.
+    pub effort: Option<Effort>,
     /// Human-readable explanation, for logs.
     pub reason: String,
+}
+
+/// Where the engine looks up the model a conversation was last routed to,
+/// when it is not in memory (e.g. after a restart).
+pub trait SessionHistory: Send + Sync {
+    fn last_model(&self, session_key: &str) -> Option<String>;
 }
 
 struct Profile {
@@ -42,7 +53,7 @@ struct Profile {
 struct SessionState {
     model: String,
     tier: String,
-    thinking_budget: Option<u64>,
+    effort: Option<Effort>,
     last_seen: Instant,
 }
 
@@ -51,14 +62,16 @@ pub struct Engine {
     profiles: HashMap<String, Profile>,
     sessions: Mutex<HashMap<String, SessionState>>,
     ttl: Duration,
+    history: Option<Box<dyn SessionHistory>>,
 }
 
 /// What the rules picked before session handling.
+#[derive(Debug, Clone)]
 struct Pick {
     rule: String,
     tier: String,
     model: String,
-    thinking_budget: Option<u64>,
+    effort: Option<Effort>,
     reason: String,
 }
 
@@ -83,18 +96,31 @@ impl Engine {
             profiles,
             sessions: Mutex::new(HashMap::new()),
             ttl,
+            history: None,
         })
+    }
+
+    /// Lets the engine recover a conversation's model after a restart.
+    pub fn with_history(mut self, history: Box<dyn SessionHistory>) -> Self {
+        self.history = Some(history);
+        self
     }
 
     pub fn config(&self) -> &RouterConfig {
         &self.cfg
     }
 
+    /// Decides and records the session state.
     pub fn decide(&self, f: &RequestFeatures) -> Decision {
-        self.decide_at(f, Instant::now())
+        self.decide_at(f, Instant::now(), true)
     }
 
-    fn decide_at(&self, f: &RequestFeatures, now: Instant) -> Decision {
+    /// Decides without touching session state (e.g. for count_tokens).
+    pub fn peek(&self, f: &RequestFeatures) -> Decision {
+        self.decide_at(f, Instant::now(), false)
+    }
+
+    fn decide_at(&self, f: &RequestFeatures, now: Instant, commit: bool) -> Decision {
         let requested = f.model.clone().unwrap_or_default();
         let (profile_name, via_router_model, mut note) = match requested.strip_prefix(ROUTER_PREFIX)
         {
@@ -118,7 +144,7 @@ impl Engine {
             rule: rule.to_string(),
             tier: "-".to_string(),
             model: requested.clone(),
-            thinking_budget: None,
+            effort: None,
             reason,
         };
 
@@ -138,15 +164,30 @@ impl Engine {
         let mut pick = self.pick_by_rules(profile, f);
 
         // 4. constraints
-        if !self.fits(&pick.model, pick.thinking_budget, f) {
-            if let Some((tier, model, tb)) = self.smallest_fitting_tier(self.rank(&pick.model), f) {
-                pick.reason = format!(
-                    "{}; '{}' does not fit, moved to tier '{tier}'",
-                    pick.reason, pick.model
-                );
-                pick.tier = tier;
-                pick.model = model;
-                pick.thinking_budget = tb;
+        if !self.fits(&pick.model, f) {
+            match self.smallest_fitting_tier(self.rank(&pick.model), f) {
+                Some((tier, model, effort)) => {
+                    pick.reason = format!(
+                        "{}; '{}' does not fit, moved to tier '{tier}'",
+                        pick.reason, pick.model
+                    );
+                    pick.tier = tier;
+                    pick.model = model;
+                    pick.effort = effort;
+                }
+                None if !via_router_model => {
+                    pick = Pick {
+                        rule: "constraint:kept_requested".into(),
+                        tier: "-".into(),
+                        model: requested.clone(),
+                        effort: None,
+                        reason: format!(
+                            "{} picked '{}' but no tier fits the request: kept requested",
+                            pick.rule, pick.model
+                        ),
+                    };
+                }
+                None => {}
             }
         }
 
@@ -158,7 +199,7 @@ impl Engine {
                         rule: "capped:requested".into(),
                         tier: "-".into(),
                         model: requested.clone(),
-                        thinking_budget: None,
+                        effort: None,
                         reason: format!(
                             "{} picked '{}' (above requested): kept requested",
                             pick.rule, pick.model
@@ -168,31 +209,49 @@ impl Engine {
             }
         }
 
-        // 6. sticky session
         let decision = |p: Pick, note: &str| Decision {
             profile: profile_name.clone(),
             rule: p.rule,
             tier: p.tier,
             model: p.model,
-            thinking_budget: p.thinking_budget,
+            effort: p.effort,
             reason: format!("{note}{}", p.reason),
         };
-        let Some(key) = f.session_key.as_ref().filter(|_| profile.spec.sticky) else {
+
+        // 6. session
+        let Some(raw_key) = f.session_key.as_ref().filter(|_| profile.spec.sticky) else {
             return decision(pick, &note);
         };
+        // Same opening message under two profiles = two conversations.
+        let key = &format!("{profile_name}|{raw_key}");
         let mut sessions = self.sessions.lock().expect("sessions lock");
         if sessions.len() > 10_000 {
             sessions.retain(|_, s| now.duration_since(s.last_seen) < self.ttl);
         }
-        let existing = sessions
+        let mut existing = sessions
             .get(key)
             .filter(|s| now.duration_since(s.last_seen) < self.ttl)
             .cloned();
+        let in_progress = f.message_count > 1;
+        if existing.is_none() && in_progress {
+            if let Some(m) = self.history.as_ref().and_then(|h| h.last_model(raw_key)) {
+                note.push_str("session restored from log; ");
+                existing = Some(SessionState {
+                    tier: self.tier_of(&m),
+                    model: m,
+                    effort: None,
+                    last_seen: now,
+                });
+            }
+        }
+
         let result = match existing {
-            None => pick,
             Some(s) => {
-                let escalate =
-                    profile.spec.allow_escalation && self.rank(&pick.model) > self.rank(&s.model);
+                // Only an explicit rule can move a session up: falling through
+                // to the default tier is not a reason to switch model.
+                let escalate = profile.spec.allow_escalation
+                    && pick.rule != "default"
+                    && self.rank(&pick.model) > self.rank(&s.model);
                 if escalate {
                     note.push_str(&format!("session escalated from '{}'; ", s.model));
                     Pick {
@@ -202,26 +261,41 @@ impl Engine {
                 } else {
                     Pick {
                         rule: "sticky".into(),
-                        tier: s.tier.clone(),
-                        model: s.model.clone(),
-                        thinking_budget: s.thinking_budget,
                         reason: format!(
                             "session pinned to '{}' (rules said '{}' via {})",
                             s.model, pick.model, pick.rule
                         ),
+                        tier: s.tier,
+                        model: s.model,
+                        effort: s.effort,
                     }
                 }
             }
-        };
-        sessions.insert(
-            key.clone(),
-            SessionState {
-                model: result.model.clone(),
-                tier: result.tier.clone(),
-                thinking_budget: result.thinking_budget,
-                last_seen: now,
+            // A conversation that started before the router saw it: switching
+            // now would drop earlier reasoning and rebuild the cache.
+            None if in_progress && !via_router_model => Pick {
+                rule: "conversation_in_progress".into(),
+                tier: "-".into(),
+                model: requested.clone(),
+                effort: None,
+                reason: format!(
+                    "conversation already in progress and unknown to the router: kept requested (rules said '{}')",
+                    pick.model
+                ),
             },
-        );
+            None => pick,
+        };
+        if commit {
+            sessions.insert(
+                key.to_string(),
+                SessionState {
+                    model: result.model.clone(),
+                    tier: result.tier.clone(),
+                    effort: result.effort,
+                    last_seen: now,
+                },
+            );
+        }
         decision(result, &note)
     }
 
@@ -238,7 +312,7 @@ impl Engine {
             rule,
             tier: tier_name,
             model: tier.model.clone(),
-            thinking_budget: tier.thinking_budget,
+            effort: tier.effort,
         }
     }
 
@@ -246,13 +320,21 @@ impl Engine {
         self.cfg.rank_of(model).unwrap_or(u8::MAX)
     }
 
-    fn fits(&self, model: &str, thinking_budget: Option<u64>, f: &RequestFeatures) -> bool {
+    fn tier_of(&self, model: &str) -> String {
+        self.cfg
+            .tiers
+            .iter()
+            .find(|(_, t)| t.model == model)
+            .map(|(n, _)| n.clone())
+            .unwrap_or_else(|| "-".into())
+    }
+
+    fn fits(&self, model: &str, f: &RequestFeatures) -> bool {
         let Some(m) = self.cfg.models.get(model) else {
             return true;
         };
         let need = f.est_input_tokens + f.max_tokens.unwrap_or(0);
-        let thinking_ok = m.thinking || (!f.thinking_enabled && thinking_budget.is_none());
-        need <= m.context_window && thinking_ok
+        need <= m.context_window && (!f.forced_tool_choice || m.forced_tool_choice)
     }
 
     /// Smallest tier at or above `min_rank` whose model fits the request.
@@ -260,18 +342,18 @@ impl Engine {
         &self,
         min_rank: u8,
         f: &RequestFeatures,
-    ) -> Option<(String, String, Option<u64>)> {
+    ) -> Option<(String, String, Option<Effort>)> {
         let mut tiers: Vec<_> = self
             .cfg
             .tiers
             .iter()
             .filter(|(_, t)| self.rank(&t.model) >= min_rank)
             .collect();
-        tiers.sort_by_key(|(_, t)| (self.rank(&t.model), t.thinking_budget.unwrap_or(0)));
+        tiers.sort_by_key(|(_, t)| (self.rank(&t.model), t.effort));
         tiers
             .into_iter()
-            .find(|(_, t)| self.fits(&t.model, t.thinking_budget, f))
-            .map(|(n, t)| (n.clone(), t.model.clone(), t.thinking_budget))
+            .find(|(_, t)| self.fits(&t.model, f))
+            .map(|(n, t)| (n.clone(), t.model.clone(), t.effort))
     }
 }
 
@@ -312,6 +394,7 @@ mod tests {
             model: Some(model.into()),
             max_tokens: Some(8000),
             tool_count: 5,
+            message_count: 1,
             est_input_tokens: 20_000,
             texts: Texts {
                 system: "sys".into(),
@@ -378,14 +461,39 @@ mod tests {
     }
 
     #[test]
-    fn huge_context_goes_large_and_constraints_move_up() {
+    fn tier_effort_is_part_of_the_decision() {
+        let d = engine().decide(&feats("claude-opus-5-5", "c'è un bug nel parser"));
+        assert_eq!(d.tier, "medium_think");
+        assert_eq!(d.effort, Some(Effort::High));
+    }
+
+    #[test]
+    fn huge_context_goes_large_and_no_fit_keeps_requested() {
         let mut f = feats("router/risparmio", "ciao");
         f.est_input_tokens = 180_000;
         assert_eq!(engine().decide(&f).model, "claude-opus-5-5");
 
-        // Over the context window of every model: nothing fits, the rule's pick stays.
-        f.est_input_tokens = 500_000;
-        assert_eq!(engine().decide(&f).rule, "contesto-enorme");
+        // Beyond every context window: a concrete requested model is kept.
+        let mut g = feats("claude-opus-5-5", "ciao");
+        g.est_input_tokens = 2_000_000;
+        let d = engine().decide(&g);
+        assert_eq!(
+            (d.rule.as_str(), d.model.as_str()),
+            ("constraint:kept_requested", "claude-opus-5-5")
+        );
+    }
+
+    #[test]
+    fn forced_tool_use_avoids_models_that_reject_it() {
+        // Every 5.5 model in the example rejects forced tool use: keep requested.
+        let mut f = feats("claude-sonnet-5", "Generate a title");
+        f.tool_count = 1;
+        f.forced_tool_choice = true;
+        let d = engine().decide(&f);
+        assert_eq!(
+            (d.rule.as_str(), d.model.as_str()),
+            ("constraint:kept_requested", "claude-sonnet-5")
+        );
     }
 
     #[test]
@@ -397,6 +505,7 @@ mod tests {
         assert_eq!(first.model, "claude-haiku-5-5");
 
         // Same session, a debug request: escalation to sonnet allowed.
+        f.message_count = 3;
         f.texts.last_human = "c'è un bug nel parser".into();
         let second = e.decide(&f);
         assert_eq!(second.model, "claude-sonnet-5-5");
@@ -407,6 +516,7 @@ mod tests {
         );
 
         // A simple question later: stays on sonnet, never goes back down.
+        f.message_count = 5;
         f.texts.last_human = "ok grazie".into();
         let third = e.decide(&f);
         assert_eq!(
@@ -421,9 +531,53 @@ mod tests {
         let mut f = feats("router/risparmio", "c'è un bug");
         f.session_key = Some("s2".into());
         let t0 = Instant::now();
-        assert_eq!(e.decide_at(&f, t0).model, "claude-sonnet-5-5");
+        assert_eq!(e.decide_at(&f, t0, true).model, "claude-sonnet-5-5");
         f.texts.last_human = "ciao".into();
         let later = t0 + Duration::from_secs(121 * 60);
-        assert_eq!(e.decide_at(&f, later).model, "claude-haiku-5-5");
+        assert_eq!(e.decide_at(&f, later, true).model, "claude-haiku-5-5");
+    }
+
+    #[test]
+    fn unknown_conversation_in_progress_keeps_requested() {
+        let mut f = feats("claude-opus-5-5", "spiega questo file");
+        f.session_key = Some("s3".into());
+        f.message_count = 7;
+        let d = engine().decide(&f);
+        assert_eq!(
+            (d.rule.as_str(), d.model.as_str()),
+            ("conversation_in_progress", "claude-opus-5-5")
+        );
+    }
+
+    struct FixedHistory(&'static str);
+    impl SessionHistory for FixedHistory {
+        fn last_model(&self, _: &str) -> Option<String> {
+            Some(self.0.to_string())
+        }
+    }
+
+    #[test]
+    fn session_is_restored_from_history_after_restart() {
+        let e = engine().with_history(Box::new(FixedHistory("claude-haiku-5-5")));
+        let mut f = feats("claude-opus-5-5", "ok, continua");
+        f.session_key = Some("s4".into());
+        f.message_count = 9;
+        let d = e.decide(&f);
+        assert_eq!(
+            (d.rule.as_str(), d.model.as_str()),
+            ("sticky", "claude-haiku-5-5")
+        );
+        assert!(d.reason.contains("restored"), "{}", d.reason);
+    }
+
+    #[test]
+    fn peek_does_not_record_the_session() {
+        let e = engine();
+        let mut f = feats("router/risparmio", "c'è un bug");
+        f.session_key = Some("s5".into());
+        assert_eq!(e.peek(&f).model, "claude-sonnet-5-5");
+        // Had peek committed, this would be pinned to sonnet.
+        f.texts.last_human = "spiega".into();
+        assert_eq!(e.decide(&f).model, "claude-haiku-5-5");
     }
 }

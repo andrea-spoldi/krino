@@ -6,14 +6,14 @@ MVP scope: Anthropic only, routing among Claude models (Haiku / Sonnet / Opus).
 ## Status
 - Step 1 ✅ observation proxy: byte-for-byte pass-through, SSE usage tee, SQLite log, `report`
 - Step 2 ✅ shadow routing: YAML rules engine, decisions logged but NOT applied
-- Step 3 ⏳ active routing: rewrite `model`, adapt params (max_tokens, thinking, betas), 429/5xx fallback, `router/*` in `/v1/models`
+- Step 3 ✅ active routing: model rewrite + request adaptation (`adapt.rs`), retry original on 400, `fallback_to` on 429/5xx/529, `router/*` in `/v1/models`, sessions restored from the DB after restart. Needs real-world validation with Claude Code.
 - Then: Tauri 2 app (`crates/router-app`) on top of `router-core`
 
 ## Stack
 Rust 2021, Cargo workspace. axum 0.8 + reqwest 0.12 (rustls), tokio, rusqlite (bundled), serde_yaml, regex, clap.
 
 ## Layout
-- `crates/router-core` — library: `proxy` (forward + tee), `features`, `usage` (SSE parser), `router_config` + `routing` (rules engine), `store` (SQLite + migrations), `report`
+- `crates/router-core` — library: `proxy` (forward, tee, retries), `features`, `usage` (SSE parser), `router_config` + `routing` (rules engine), `adapt` (request rewrite for the chosen model), `store` (SQLite + migrations, session history), `report`
 - `crates/router-cli` — binary `llm-router`: `serve`, `report`, `check-config`, `explain`
 - `router.example.yaml` — reference config; a unit test loads it, keep it valid
 
@@ -21,16 +21,19 @@ Rust 2021, Cargo workspace. axum 0.8 + reqwest 0.12 (rustls), tokio, rusqlite (b
 - Build: `cargo build`
 - Test: `cargo test` (unit + e2e against a fake Anthropic upstream in `crates/router-core/tests/proxy_e2e.rs`)
 - Lint/format: `cargo clippy --all-targets` and `cargo fmt` — must be clean before finishing
-- Run (shadow): `cargo run -p router-cli -- serve --mode shadow --config router.yaml --db ~/.llm-router/log.db`
+- Run: `cargo run -p router-cli -- serve --mode shadow|active --config router.yaml --db ~/.llm-router/log.db`
 - Try a rule: `cargo run -p router-cli -- explain --config router.example.yaml body.json`
 - Report: `cargo run -p router-cli -- report --db ~/.llm-router/log.db --config router.yaml`
 
 ## Invariants (do not break)
-- Outside active routing, the request body is forwarded **exactly** as received: never re-serialize it. Unknown fields and betas must reach Anthropic untouched (there is an e2e test for this).
+- In observe/shadow mode, and in active mode when the decision keeps the requested model with nothing to adapt, the request body is forwarded **exactly** as received: never re-serialize it (e2e tests check this).
+- In active mode only `adapt::rewrite` may change a request body; every change is recorded in `adaptations`. serde_json `preserve_order` must stay on so unknown fields and key order survive a rewrite.
+- Retries/fallbacks only before any byte reaches the client; max `max_attempts` upstream calls.
+- The router picks a model only at the start of a conversation; never move a conversation down, and never move an unknown in-progress conversation (`conversation_in_progress`).
 - Forward all headers except hop-by-hop and `accept-encoding`; forward all paths, not just `/v1/messages`.
 - Never store credentials (only `auth_kind`). Never store prompt text unless `--log-prompts`. Hash system prompt, session key and `metadata.user_id`.
 - Listen on loopback only unless `--allow-remote`.
-- Changing a model mid-session is expensive (prompt cache is per model): keep sticky sessions on by default and never route a session downward.
+- Model capabilities (thinking modes, forced tool use, sampling params) come from Anthropic's model docs: when docs say nothing, default to the conservative value and say so in a comment.
 - `router-core` must stay UI-agnostic: no Tauri or CLI dependencies in it.
 
 ## Guardrails

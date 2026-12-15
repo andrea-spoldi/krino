@@ -5,6 +5,7 @@
 //! extracts request features and response usage and logs them to SQLite.
 //! No routing decision is applied yet.
 
+pub mod adapt;
 pub mod config;
 pub mod features;
 pub mod proxy;

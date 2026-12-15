@@ -3,18 +3,21 @@
 Router locale tra IDE/agent e LLM che sceglie il modello in base al task.
 MVP: solo Anthropic, routing tra i modelli Claude.
 
-**Stato: Step 2, routing in ombra.** Il proxy inoltra ogni richiesta ad
-Anthropic senza modificarla e registra in SQLite feature della richiesta e
-usage della risposta (Step 1). In modalità `shadow` calcola anche quale modello
-*avrebbe* scelto il router e lo registra, senza applicarlo (Step 2).
-Il routing attivo è lo Step 3.
+**Stato: Step 3, routing attivo.** Tre modalità:
+
+- `observe` (Step 1): inoltra ogni richiesta senza modificarla e registra in
+  SQLite feature della richiesta e usage della risposta;
+- `shadow` (Step 2): calcola anche quale modello *avrebbe* scelto il router e
+  lo registra, senza applicarlo;
+- `active` (Step 3): applica la decisione, riscrive la richiesta per il
+  modello scelto e ripiega su un altro modello in caso di errore.
 
 ## Struttura
 
 ```
 crates/
   router-core/   libreria: proxy, feature extraction, parser usage SSE,
-                 config e motore di regole, store, report
+                 config e motore di regole, adattamento richieste, store, report
   router-cli/    binario `llm-router` (serve, report, check-config, explain)
   # router-app/  app Tauri 2 (più avanti), riusa router-core
 ```
@@ -49,7 +52,7 @@ Opzioni di `serve` (anche come variabili d'ambiente):
 | `--upstream` | `LLM_ROUTER_UPSTREAM` | `https://api.anthropic.com` |
 | `--db` | `LLM_ROUTER_DB` | `llm-router.db` |
 | `--log-prompts` | `LLM_ROUTER_LOG_PROMPTS` | off |
-| `--mode` | `LLM_ROUTER_MODE` | `observe` (oppure `shadow`) |
+| `--mode` | `LLM_ROUTER_MODE` | `observe` (oppure `shadow`, `active`) |
 | `--config` | `LLM_ROUTER_CONFIG` | nessuno (obbligatorio con `shadow`) |
 
 Log più dettagliati: `RUST_LOG=router_core=debug`.
@@ -79,22 +82,34 @@ Il database dello Step 1 viene migrato automaticamente (nuove colonne
 ### Configurazione (`router.yaml`)
 
 - **`models`**: catalogo dei modelli che il router può scegliere, con `rank`
-  (1 = il più piccolo), context window, output massimo, supporto al thinking
-  e, opzionale, `price` in USD per milione di token.
+  (1 = il più piccolo), context window, output massimo, `price` in USD per
+  milione di token e le capacità usate in modalità attiva:
+  - `thinking_modes`: valori di `thinking.type` accettati; una richiesta con un
+    valore diverso viene adattata;
+  - `forced_tool_choice`: se `false`, le richieste con `tool_choice` di tipo
+    `any`/`tool` non vengono mai mandate a quel modello;
+  - `sampling_params`: se `false`, `temperature`/`top_p`/`top_k` vengono tolti;
+  - `fallback_to`: modelli da provare, in ordine, su 429, 5xx e 529.
 - **`families`**: rank per modelli richiesti che non sono nel catalogo (versioni
   precedenti, id con data), per prefisso.
-- **`tiers`**: un tier è un modello più un eventuale `thinking_budget`.
+- **`tiers`**: un tier è un modello più un eventuale `effort` (`low`,
+  `medium`, `high`, `xhigh`, `max`, inviato come `output_config.effort`). Senza
+  `effort` resta quello del client o il default del modello. Il vecchio
+  `thinking_budget` non è più accettato: i modelli 5.x rifiutano
+  `budget_tokens`.
 - **`profiles`**: ciascuno ha regole, tier di default e:
   - `client_model_policy`: `honor` (tiene il modello del client),
     `override` (decidono le regole), `downgrade_only` (decidono le regole, ma
     mai sopra il modello chiesto dal client). Default: `downgrade_only`.
   - `sticky`: un solo modello per conversazione, per non perdere il prompt cache.
-  - `allow_escalation`: con sticky attivo, un turno successivo può spostare la
-    sessione verso l'alto, mai verso il basso.
+  - `allow_escalation`: con sticky attivo, una regola esplicita su un turno
+    successivo può spostare la sessione verso l'alto, mai verso il basso. Il
+    tier di default non fa mai salire una sessione.
 - **`default_profile`**: profilo usato quando il client chiede un modello
-  concreto. I modelli `router/<profilo>` saranno usabili con lo Step 3: in
-  modalità ombra vengono rifiutati con un errore 400, perché Anthropic non li
-  conosce.
+  concreto. Per scegliere un profilo esplicitamente, il client chiede il
+  modello `router/<profilo>` (solo in modalità attiva: in modalità ombra
+  queste richieste vengono rifiutate con un 400, perché Anthropic non conosce
+  quei nomi).
 
 Condizioni disponibili in `when` (tutte quelle presenti devono valere):
 `context_tokens`, `max_tokens`, `message_count`, `user_turns`, `tool_count`
@@ -109,8 +124,15 @@ tool result) e i blocchi `<system-reminder>` che Claude Code inserisce nei
 messaggi.
 
 Ordine di valutazione: profilo → policy sul modello del client → regole (vince
-la prima) → vincoli (context window, thinking) → tetto di `downgrade_only` →
-sessione sticky.
+la prima) → vincoli (context window, tool forzati) → tetto di
+`downgrade_only` → sessione.
+
+Il router sceglie il modello **solo all'inizio di una conversazione**. I turni
+successivi restano sullo stesso modello (salvo escalation). Una conversazione
+già in corso che il router non conosce, per esempio iniziata prima di
+attivarlo, resta sul modello chiesto dal client (regola
+`conversation_in_progress`). In modalità attiva, dopo un riavvio il router
+recupera dal database il modello di ogni conversazione recente.
 
 ### Provare le regole
 
@@ -136,6 +158,58 @@ si avrebbe avuto seguendo il router:
 
 È una stima, non una misura: il costo vero di un modello diverso dipende anche
 da quanto produce e da quante iterazioni servono.
+
+## Step 3: routing attivo
+
+```bash
+./target/release/llm-router check-config --config router.yaml
+./target/release/llm-router serve --mode active --config router.yaml --db ~/.llm-router/log.db
+```
+
+Claude Code continua a chiedere i suoi modelli e il router decide in base al
+`default_profile`. In alternativa scegli un profilo dal selettore `/model`: in
+modalità attiva i profili compaiono in `/v1/models` come `router/<profilo>`.
+
+Per tornare indietro basta riavviare con `--mode shadow` o `--mode observe`,
+oppure togliere `ANTHROPIC_BASE_URL`.
+
+### Cosa viene modificato nella richiesta
+
+Solo quando il modello scelto è diverso da quello chiesto, o il tier imposta un
+effort. Altrimenti i byte passano invariati. Le modifiche:
+
+- `model`;
+- `max_tokens` ridotto all'output massimo del modello, se lo supera;
+- `thinking`: un tipo che il modello rifiuta viene convertito (`disabled` ↔
+  `between_tools` se disponibile, altrimenti tolto: vale il default del
+  modello, cioè il thinking adattivo);
+- `temperature`, `top_p`, `top_k` tolti se il modello non li accetta;
+- `output_config.effort` impostato dal tier; abbassato a `high` se il thinking
+  è `disabled`/`between_tools`, che non funzionano a `xhigh`/`max`.
+
+Tutti gli altri campi, anche quelli sconosciuti, restano invariati e nello
+stesso ordine. Ogni modifica è registrata nella colonna `adaptations`.
+
+### Rete di sicurezza
+
+- **400 su una richiesta riscritta:** il router la rimanda così come l'ha
+  inviata il client. Copre i casi che il catalogo non prevede, per esempio un
+  header beta non supportato dal modello scelto.
+- **429, 500, 502, 503, 504, 529:** il router prova i modelli in
+  `fallback_to`, in ordine.
+- Al massimo 3 tentativi per richiesta, e solo prima che il client abbia
+  ricevuto qualcosa. Un errore che arriva dentro uno stream già iniziato
+  (per esempio `overloaded_error` a metà risposta) non può essere ritentato.
+- Gli header `x-llm-router-model` e `x-llm-router-request-id` nella risposta
+  dicono quale modello ha risposto e quale riga del database corrisponde.
+
+### Report
+
+La sezione `active routing` mostra quante richieste sono andate su un altro
+modello, retry e fallback, le modifiche fatte alle richieste e il confronto tra
+il costo reale e quello stimato se ogni richiesta fosse andata al modello
+chiesto dal client (stessi token, prezzi del modello chiesto; le richieste
+`router/*` non hanno un modello di confronto e sono escluse).
 
 ## Cosa fa (e cosa non fa)
 
@@ -175,9 +249,11 @@ da quanto produce e da quante iterazioni servono.
 ### Verifiche manuali da fare
 
 1. **Modalità auto di Claude Code**: verifica che funzioni attraverso il proxy.
-2. **Thinking tra modelli**: una conversazione con thinking su Sonnet, poi il
-   turno successivo inviato a Opus con i blocchi di thinking nella cronologia.
-   Il risultato dice se il cambio di modello in sessione è praticabile.
+2. **Thinking tra modelli**: risolta dalla documentazione. Quando una
+   richiesta contiene blocchi di thinking che il modello di destinazione non sa
+   leggere, l'API li scarta senza errore e senza fatturarli. Cambiare modello a
+   metà conversazione non fallisce, ma perde il ragionamento precedente e il
+   cache: per questo il router sceglie solo all'inizio della conversazione.
 
 ## Query utili
 
@@ -226,6 +302,5 @@ Note sul calcolo:
 
 ## Prossimo step
 
-Step 3, routing attivo: riscrittura del campo `model`, adattamento dei
-parametri (`max_tokens`, thinking, header beta) al modello scelto, fallback sui
-429, profili `router/*` esposti in `/v1/models`.
+App Tauri 2 (`crates/router-app`) sopra `router-core`: configurazione di
+profili e regole, dashboard dei costi.

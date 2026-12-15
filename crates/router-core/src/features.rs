@@ -34,7 +34,15 @@ pub struct RequestFeatures {
     pub has_documents: bool,
     pub has_cache_control: bool,
     pub thinking_enabled: bool,
+    /// `thinking.type` as sent by the client, if any.
+    pub thinking_type: Option<String>,
     pub thinking_budget: Option<u64>,
+    /// `tool_choice` of type `any` or `tool`.
+    pub forced_tool_choice: bool,
+    /// The request sets `temperature`, `top_p` or `top_k`.
+    pub has_sampling_params: bool,
+    /// `output_config.effort` as sent by the client, if any.
+    pub effort: Option<String>,
     pub system_chars: usize,
     pub est_input_tokens: u64,
     pub last_human_chars: usize,
@@ -179,8 +187,23 @@ pub fn extract(body: &Value, keep_prompt_text: bool) -> RequestFeatures {
     if let Some(t) = body.get("thinking") {
         let kind = t.get("type").and_then(Value::as_str).unwrap_or("");
         f.thinking_enabled = !kind.is_empty() && kind != "disabled";
+        f.thinking_type = (!kind.is_empty()).then(|| kind.to_string());
         f.thinking_budget = t.get("budget_tokens").and_then(Value::as_u64);
     }
+    f.forced_tool_choice = matches!(
+        body.get("tool_choice")
+            .and_then(|t| t.get("type"))
+            .and_then(Value::as_str),
+        Some("any") | Some("tool")
+    );
+    f.has_sampling_params = ["temperature", "top_p", "top_k"]
+        .iter()
+        .any(|k| body.get(*k).is_some());
+    f.effort = body
+        .get("output_config")
+        .and_then(|o| o.get("effort"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
 
     let mut total_chars = system.chars() + tools_chars;
     let mut first_user_text: Option<String> = None;
@@ -282,6 +305,9 @@ mod tests {
         assert!(f.has_cache_control);
         assert!(f.thinking_enabled);
         assert_eq!(f.thinking_budget, Some(8000));
+        assert_eq!(f.thinking_type.as_deref(), Some("enabled"));
+        assert!(!f.forced_tool_choice);
+        assert!(!f.has_sampling_params);
         assert!(f.system_hash.is_some());
         assert!(f.session_key.is_some());
         assert!(f.client_user_hash.is_some());
@@ -321,6 +347,22 @@ mod tests {
             "a  b"
         );
         assert_eq!(strip_injected("a <system-reminder>unterminated"), "a");
+    }
+
+    #[test]
+    fn detects_forced_tools_sampling_and_effort() {
+        let body = json!({
+            "tool_choice": {"type": "tool", "name": "x"},
+            "temperature": 0.2,
+            "output_config": {"effort": "low"},
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let f = extract(&body, false);
+        assert!(f.forced_tool_choice);
+        assert!(f.has_sampling_params);
+        assert_eq!(f.effort.as_deref(), Some("low"));
+        let auto = json!({"tool_choice": {"type": "auto"}, "messages": []});
+        assert!(!extract(&auto, false).forced_tool_choice);
     }
 
     #[test]

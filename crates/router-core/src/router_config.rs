@@ -5,7 +5,7 @@ use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::report::Price;
 
@@ -35,14 +35,92 @@ pub struct ModelSpec {
     pub max_output: u64,
     #[serde(default = "yes")]
     pub thinking: bool,
+    /// `thinking.type` values the model accepts. A request whose thinking type
+    /// is not listed is adapted when routed to this model.
+    #[serde(default = "default_thinking_modes")]
+    pub thinking_modes: Vec<ThinkingMode>,
+    /// Accepts `tool_choice` of type `any` / `tool`. If not, requests that
+    /// force a tool are never routed to this model.
+    #[serde(default = "yes")]
+    pub forced_tool_choice: bool,
+    /// Accepts `temperature`, `top_p`, `top_k`. If not, they are removed
+    /// when a request is routed to this model.
+    #[serde(default = "yes")]
+    pub sampling_params: bool,
+    /// Models to try, in order, when this one is overloaded or rate limited
+    /// (active mode only).
+    #[serde(default)]
+    pub fallback_to: Vec<String>,
     #[serde(default)]
     pub price: Option<Price>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingMode {
+    Adaptive,
+    Enabled,
+    Disabled,
+    BetweenTools,
+}
+
+impl ThinkingMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ThinkingMode::Adaptive => "adaptive",
+            ThinkingMode::Enabled => "enabled",
+            ThinkingMode::Disabled => "disabled",
+            ThinkingMode::BetweenTools => "between_tools",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "adaptive" => Some(ThinkingMode::Adaptive),
+            "enabled" => Some(ThinkingMode::Enabled),
+            "disabled" => Some(ThinkingMode::Disabled),
+            "between_tools" => Some(ThinkingMode::BetweenTools),
+            _ => None,
+        }
+    }
+}
+
+fn default_thinking_modes() -> Vec<ThinkingMode> {
+    vec![ThinkingMode::Adaptive]
+}
+
+/// `output_config.effort` levels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl Effort {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+            Effort::Xhigh => "xhigh",
+            Effort::Max => "max",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TierSpec {
     pub model: String,
+    /// Sets `output_config.effort` when a request is routed to this tier.
+    /// If omitted, the client's effort (or the model default) is kept.
+    #[serde(default)]
+    pub effort: Option<Effort>,
+    /// Removed: 5-series models reject `budget_tokens`. Kept only to give a
+    /// clear error for configs written for Step 2.
     #[serde(default)]
     pub thinking_budget: Option<u64>,
 }
@@ -67,7 +145,8 @@ pub struct ProfileSpec {
     /// Keep one model per conversation (protects the prompt cache).
     #[serde(default = "yes")]
     pub sticky: bool,
-    /// With sticky on, allow a later turn to move the session to a higher rank.
+    /// With sticky on, allow a later turn to move the session to a higher rank
+    /// when an explicit rule (not the default tier) asks for it.
     #[serde(default = "yes")]
     pub allow_escalation: bool,
     #[serde(default)]
@@ -177,22 +256,26 @@ impl RouterConfig {
             bail!("'models' is empty");
         }
         for (name, t) in &self.tiers {
-            let Some(m) = self.models.get(&t.model) else {
+            if !self.models.contains_key(&t.model) {
                 bail!("tier '{name}' uses unknown model '{}'", t.model);
-            };
-            if let Some(b) = t.thinking_budget {
-                if !m.thinking {
-                    bail!(
-                        "tier '{name}' sets thinking_budget but '{}' has thinking: false",
-                        t.model
-                    );
+            }
+            if t.thinking_budget.is_some() {
+                bail!(
+                    "tier '{name}': 'thinking_budget' is no longer supported (5-series models reject \
+                     budget_tokens). Use 'effort: low|medium|high|xhigh|max' instead"
+                );
+            }
+        }
+        for (name, m) in &self.models {
+            if m.thinking_modes.is_empty() {
+                bail!("model '{name}': 'thinking_modes' must list at least one mode");
+            }
+            for f in &m.fallback_to {
+                if !self.models.contains_key(f) {
+                    bail!("model '{name}': fallback_to '{f}' is not in 'models'");
                 }
-                if b >= m.max_output {
-                    bail!(
-                        "tier '{name}': thinking_budget {b} must be below max_output {} of '{}'",
-                        m.max_output,
-                        t.model
-                    );
+                if f == name {
+                    bail!("model '{name}': fallback_to cannot point to itself");
                 }
             }
         }
