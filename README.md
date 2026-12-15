@@ -1,0 +1,210 @@
+# llm-router
+
+Router locale tra IDE/agent e LLM che sceglie il modello in base al task.
+MVP: solo Anthropic, routing tra i modelli Claude.
+
+**Stato: Step 2, routing in ombra.** Il proxy inoltra ogni richiesta ad
+Anthropic senza modificarla e registra in SQLite feature della richiesta e
+usage della risposta (Step 1). In modalità `shadow` calcola anche quale modello
+*avrebbe* scelto il router e lo registra, senza applicarlo (Step 2).
+Il routing attivo è lo Step 3.
+
+## Struttura
+
+```
+crates/
+  router-core/   libreria: proxy, feature extraction, parser usage SSE,
+                 config e motore di regole, store, report
+  router-cli/    binario `llm-router` (serve, report, check-config, explain)
+  # router-app/  app Tauri 2 (più avanti), riusa router-core
+```
+
+## Build
+
+```bash
+cargo build --release
+cargo test
+```
+
+## Uso
+
+```bash
+# 1. avvia il proxy (solo loopback; --allow-remote per forzare)
+./target/release/llm-router serve --db ~/.llm-router/log.db
+
+# 2. in un altro terminale, punta Claude Code al proxy
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8787
+claude
+
+# 3. dopo qualche giorno di uso reale
+./target/release/llm-router report --db ~/.llm-router/log.db --since-hours 168 \
+    --pricing pricing.example.json
+```
+
+Opzioni di `serve` (anche come variabili d'ambiente):
+
+| flag | env | default |
+|---|---|---|
+| `--listen` | `LLM_ROUTER_LISTEN` | `127.0.0.1:8787` |
+| `--upstream` | `LLM_ROUTER_UPSTREAM` | `https://api.anthropic.com` |
+| `--db` | `LLM_ROUTER_DB` | `llm-router.db` |
+| `--log-prompts` | `LLM_ROUTER_LOG_PROMPTS` | off |
+| `--mode` | `LLM_ROUTER_MODE` | `observe` (oppure `shadow`) |
+| `--config` | `LLM_ROUTER_CONFIG` | nessuno (obbligatorio con `shadow`) |
+
+Log più dettagliati: `RUST_LOG=router_core=debug`.
+
+Ogni richiesta produce una riga di log, ad esempio:
+
+```
+POST /v1/messages 200 model=claude-opus-5-5 shadow=claude-haiku-5-5 [domande-semplici] in=12 out=310 cache_rd=41000 ...
+```
+
+`shadow==` significa che il router avrebbe scelto lo stesso modello.
+
+## Step 2: routing in ombra
+
+```bash
+cp router.example.yaml router.yaml          # poi adattalo, prezzi inclusi
+./target/release/llm-router check-config --config router.yaml
+./target/release/llm-router serve --mode shadow --config router.yaml --db ~/.llm-router/log.db
+
+# dopo qualche giorno
+./target/release/llm-router report --db ~/.llm-router/log.db --config router.yaml
+```
+
+Il database dello Step 1 viene migrato automaticamente (nuove colonne
+`shadow_*`); le righe già registrate restano.
+
+### Configurazione (`router.yaml`)
+
+- **`models`**: catalogo dei modelli che il router può scegliere, con `rank`
+  (1 = il più piccolo), context window, output massimo, supporto al thinking
+  e, opzionale, `price` in USD per milione di token.
+- **`families`**: rank per modelli richiesti che non sono nel catalogo (versioni
+  precedenti, id con data), per prefisso.
+- **`tiers`**: un tier è un modello più un eventuale `thinking_budget`.
+- **`profiles`**: ciascuno ha regole, tier di default e:
+  - `client_model_policy`: `honor` (tiene il modello del client),
+    `override` (decidono le regole), `downgrade_only` (decidono le regole, ma
+    mai sopra il modello chiesto dal client). Default: `downgrade_only`.
+  - `sticky`: un solo modello per conversazione, per non perdere il prompt cache.
+  - `allow_escalation`: con sticky attivo, un turno successivo può spostare la
+    sessione verso l'alto, mai verso il basso.
+- **`default_profile`**: profilo usato quando il client chiede un modello
+  concreto. I modelli `router/<profilo>` saranno usabili con lo Step 3: in
+  modalità ombra vengono rifiutati con un errore 400, perché Anthropic non li
+  conosce.
+
+Condizioni disponibili in `when` (tutte quelle presenti devono valere):
+`context_tokens`, `max_tokens`, `message_count`, `user_turns`, `tool_count`
+(range con `min`/`max`), `tools`, `thinking`, `images`, `in_tool_loop`
+(booleani), `requested_model`, `last_user_message`, `system_prompt` (regex,
+senza distinzione tra maiuscole e minuscole). Un campo sconosciuto è un errore,
+così un refuso non disattiva una regola in silenzio.
+
+`last_user_message` è l'ultimo testo scritto dall'utente: vengono ignorati i
+risultati dei tool (in un ciclo agentico l'ultimo messaggio è quasi sempre un
+tool result) e i blocchi `<system-reminder>` che Claude Code inserisce nei
+messaggi.
+
+Ordine di valutazione: profilo → policy sul modello del client → regole (vince
+la prima) → vincoli (context window, thinking) → tetto di `downgrade_only` →
+sessione sticky.
+
+### Provare le regole
+
+```bash
+./target/release/llm-router explain --config router.yaml richiesta.json
+```
+
+Stampa la decisione, il motivo e le feature estratte per un body
+`/v1/messages` salvato in un file.
+
+### Come viene stimato il costo "ombra"
+
+Nel report, la sezione `shadow routing` confronta il costo reale con quello che
+si avrebbe avuto seguendo il router:
+
+- usa i token reali della risposta, prezzati con le tariffe del modello ombra
+  (si assume una lunghezza di output simile);
+- quando il modello ombra **cambia all'interno di una sessione**, le letture
+  dal cache di quella richiesta vengono contate come scritture, perché il nuovo
+  modello dovrebbe ricostruire il cache;
+- il confronto include solo le richieste per cui sono noti i prezzi di
+  entrambi i modelli.
+
+È una stima, non una misura: il costo vero di un modello diverso dipende anche
+da quanto produce e da quante iterazioni servono.
+
+## Cosa fa (e cosa non fa)
+
+- **Pass-through byte per byte.** Il body arriva ad Anthropic identico a come
+  lo manda il client: nessuna ri-serializzazione, quindi campi nuovi o
+  sconosciuti e feature beta non vengono persi. Gli header vengono inoltrati
+  tutti, tranne quelli hop-by-hop e `accept-encoding` (lo togliamo per
+  ricevere lo stream non compresso e poterlo leggere).
+- **Tee dello stream.** La risposta SSE passa al client chunk per chunk; una
+  copia alimenta il parser che estrae `usage` (input, output, cache write/read),
+  modello effettivo, stop reason ed errori.
+- **Tutti gli endpoint vengono inoltrati**: `/v1/messages`,
+  `/v1/messages/count_tokens`, `/v1/models` e qualsiasi altro path.
+- **Disconnessioni**: se il client chiude a metà stream, il record viene
+  salvato con `completed = 0` e l'usage visto fino a quel momento.
+- **Upstream irraggiungibile**: risposta 502 in formato errore Anthropic.
+- `GET /_router/health` per controllare che il proxy sia attivo.
+
+## Privacy
+
+- Le credenziali **non** vengono mai salvate: si registra solo il tipo
+  (`x-api-key`, `bearer`, `none`). C'è un test che lo verifica sul file del DB.
+- Il testo dei prompt **non** viene salvato, salvo `--log-prompts`, e anche in
+  quel caso solo l'ultimo messaggio utente.
+- System prompt, sessione e `metadata.user_id` sono salvati solo come hash.
+
+## Le domande dello Step 1 e dove trovare la risposta
+
+| Domanda | Sezione del report |
+|---|---|
+| API key o token di abbonamento? | `auth kind` |
+| Quali endpoint e quali beta usa il client? | `endpoints`, `anthropic-beta values` |
+| Quante richieste vanno già su un modello piccolo? | `/v1/messages by model` |
+| Dove si concentra la spesa, quanto incide il cache? | colonne `cache_rd`, `hit%`, `cost$` |
+| L'hash di sessione distingue le conversazioni? | `sessions` (numero, durata, richieste per sessione) |
+
+### Verifiche manuali da fare
+
+1. **Modalità auto di Claude Code**: verifica che funzioni attraverso il proxy.
+2. **Thinking tra modelli**: una conversazione con thinking su Sonnet, poi il
+   turno successivo inviato a Opus con i blocchi di thinking nella cronologia.
+   Il risultato dice se il cambio di modello in sessione è praticabile.
+
+## Query utili
+
+```sql
+-- richieste più grandi (candidati a "contesto enorme")
+SELECT requested_model, est_input_tokens, input_tokens + cache_read_tokens AS real_in
+FROM requests WHERE path = '/v1/messages' ORDER BY real_in DESC LIMIT 20;
+
+-- stima vs conteggio reale (per tarare l'euristica caratteri/token)
+SELECT AVG(1.0 * est_input_tokens /
+           NULLIF(input_tokens + cache_read_tokens + cache_creation_tokens, 0))
+FROM requests WHERE path = '/v1/messages';
+
+-- distribuzione max_tokens / tool per modello richiesto
+SELECT requested_model, max_tokens, tool_count, COUNT(*)
+FROM requests WHERE path = '/v1/messages'
+GROUP BY 1, 2, 3 ORDER BY 4 DESC;
+```
+
+## Prezzi
+
+`pricing.example.json` contiene solo la struttura con valori a zero: compilalo
+con i prezzi correnti (USD per milione di token) dalla pagina prezzi di
+Anthropic. Le chiavi sono prefissi del nome modello; vince il più lungo.
+
+## Prossimo step
+
+Step 3, routing attivo: riscrittura del campo `model`, adattamento dei
+parametri (`max_tokens`, thinking, header beta) al modello scelto, fallback sui
+429, profili `router/*` esposti in `/v1/models`.

@@ -1,0 +1,309 @@
+//! `router.yaml`: model catalog, tiers, profiles and rules.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use anyhow::{bail, Context, Result};
+use regex::Regex;
+use serde::Deserialize;
+
+use crate::report::Price;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouterConfig {
+    /// Profile used when the client asks for a concrete model (not `router/<profile>`).
+    pub default_profile: String,
+    /// Concrete models the router may choose.
+    pub models: BTreeMap<String, ModelSpec>,
+    /// Model-name prefix -> rank, to rank requested models that are not in
+    /// `models` (e.g. older versions the client still uses).
+    #[serde(default)]
+    pub families: BTreeMap<String, u8>,
+    pub tiers: BTreeMap<String, TierSpec>,
+    pub profiles: BTreeMap<String, ProfileSpec>,
+    #[serde(default)]
+    pub session: SessionSpec,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelSpec {
+    /// 1 = smallest/cheapest. Used for "never above" comparisons.
+    pub rank: u8,
+    pub context_window: u64,
+    pub max_output: u64,
+    #[serde(default = "yes")]
+    pub thinking: bool,
+    #[serde(default)]
+    pub price: Option<Price>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TierSpec {
+    pub model: String,
+    #[serde(default)]
+    pub thinking_budget: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientModelPolicy {
+    /// Keep the model the client asked for.
+    Honor,
+    /// Rules decide, whatever the client asked for.
+    Override,
+    /// Rules decide, but never above the model the client asked for.
+    #[default]
+    DowngradeOnly,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileSpec {
+    #[serde(default)]
+    pub client_model_policy: ClientModelPolicy,
+    /// Keep one model per conversation (protects the prompt cache).
+    #[serde(default = "yes")]
+    pub sticky: bool,
+    /// With sticky on, allow a later turn to move the session to a higher rank.
+    #[serde(default = "yes")]
+    pub allow_escalation: bool,
+    #[serde(default)]
+    pub rules: Vec<RuleSpec>,
+    pub default_tier: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleSpec {
+    pub name: String,
+    pub when: Condition,
+    pub tier: String,
+}
+
+/// Inclusive numeric range; either bound may be omitted.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Range {
+    pub min: Option<u64>,
+    pub max: Option<u64>,
+}
+
+impl Range {
+    pub fn contains(&self, v: u64) -> bool {
+        self.min.is_none_or(|m| v >= m) && self.max.is_none_or(|m| v <= m)
+    }
+}
+
+/// All the conditions present must hold (AND). Regexes are case-insensitive.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Condition {
+    pub context_tokens: Option<Range>,
+    pub max_tokens: Option<Range>,
+    pub message_count: Option<Range>,
+    pub user_turns: Option<Range>,
+    pub tool_count: Option<Range>,
+    pub tools: Option<bool>,
+    pub thinking: Option<bool>,
+    pub images: Option<bool>,
+    pub in_tool_loop: Option<bool>,
+    pub requested_model: Option<String>,
+    pub last_user_message: Option<String>,
+    pub system_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionSpec {
+    /// A session not seen for this long is forgotten.
+    #[serde(default = "default_ttl")]
+    pub ttl_minutes: u64,
+}
+
+impl Default for SessionSpec {
+    fn default() -> Self {
+        Self {
+            ttl_minutes: default_ttl(),
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+fn default_ttl() -> u64 {
+    120
+}
+
+/// Rule with its regexes compiled.
+#[derive(Debug, Clone)]
+pub struct CompiledRule {
+    pub name: String,
+    pub tier: String,
+    pub when: Condition,
+    pub requested_model: Option<Regex>,
+    pub last_user_message: Option<Regex>,
+    pub system_prompt: Option<Regex>,
+}
+
+fn compile(pattern: &Option<String>, rule: &str, field: &str) -> Result<Option<Regex>> {
+    pattern
+        .as_deref()
+        .map(|p| {
+            Regex::new(&format!("(?i){p}"))
+                .with_context(|| format!("rule '{rule}': invalid regex in '{field}'"))
+        })
+        .transpose()
+}
+
+impl RouterConfig {
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("reading router config {}", path.display()))?;
+        Self::from_yaml(&raw).with_context(|| format!("in {}", path.display()))
+    }
+
+    pub fn from_yaml(raw: &str) -> Result<Self> {
+        let cfg: RouterConfig = serde_yaml::from_str(raw)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.models.is_empty() {
+            bail!("'models' is empty");
+        }
+        for (name, t) in &self.tiers {
+            let Some(m) = self.models.get(&t.model) else {
+                bail!("tier '{name}' uses unknown model '{}'", t.model);
+            };
+            if let Some(b) = t.thinking_budget {
+                if !m.thinking {
+                    bail!(
+                        "tier '{name}' sets thinking_budget but '{}' has thinking: false",
+                        t.model
+                    );
+                }
+                if b >= m.max_output {
+                    bail!(
+                        "tier '{name}': thinking_budget {b} must be below max_output {} of '{}'",
+                        m.max_output,
+                        t.model
+                    );
+                }
+            }
+        }
+        if !self.profiles.contains_key(&self.default_profile) {
+            bail!(
+                "default_profile '{}' is not defined in 'profiles'",
+                self.default_profile
+            );
+        }
+        for (pname, p) in &self.profiles {
+            if !self.tiers.contains_key(&p.default_tier) {
+                bail!(
+                    "profile '{pname}': unknown default_tier '{}'",
+                    p.default_tier
+                );
+            }
+            for r in &p.rules {
+                if !self.tiers.contains_key(&r.tier) {
+                    bail!(
+                        "profile '{pname}', rule '{}': unknown tier '{}'",
+                        r.name,
+                        r.tier
+                    );
+                }
+            }
+            p.compiled_rules()?;
+        }
+        Ok(())
+    }
+
+    /// Rank of a model name: exact catalog entry, else longest family prefix.
+    pub fn rank_of(&self, model: &str) -> Option<u8> {
+        if let Some(m) = self.models.get(model) {
+            return Some(m.rank);
+        }
+        self.families
+            .iter()
+            .filter(|(prefix, _)| model.starts_with(prefix.as_str()))
+            .max_by_key(|(prefix, _)| prefix.len())
+            .map(|(_, r)| *r)
+    }
+}
+
+impl ProfileSpec {
+    pub fn compiled_rules(&self) -> Result<Vec<CompiledRule>> {
+        self.rules
+            .iter()
+            .map(|r| {
+                Ok(CompiledRule {
+                    name: r.name.clone(),
+                    tier: r.tier.clone(),
+                    requested_model: compile(&r.when.requested_model, &r.name, "requested_model")?,
+                    last_user_message: compile(
+                        &r.when.last_user_message,
+                        &r.name,
+                        "last_user_message",
+                    )?,
+                    system_prompt: compile(&r.when.system_prompt, &r.name, "system_prompt")?,
+                    when: r.when.clone(),
+                })
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXAMPLE: &str = include_str!("../../../router.example.yaml");
+
+    #[test]
+    fn example_config_is_valid() {
+        let cfg = RouterConfig::from_yaml(EXAMPLE).expect("example config must load");
+        assert!(cfg.profiles.contains_key(&cfg.default_profile));
+        assert_eq!(cfg.rank_of("claude-sonnet-5"), Some(2), "family fallback");
+    }
+
+    #[test]
+    fn rejects_unknown_tier() {
+        let bad = r#"
+default_profile: p
+models: { m: { rank: 1, context_window: 1000, max_output: 100 } }
+tiers: { small: { model: m } }
+profiles:
+  p: { default_tier: small, rules: [ { name: r, when: {}, tier: huge } ] }
+"#;
+        let err = RouterConfig::from_yaml(bad).unwrap_err().to_string();
+        assert!(err.contains("unknown tier 'huge'"), "{err}");
+    }
+
+    #[test]
+    fn rejects_bad_regex_and_unknown_fields() {
+        let bad_regex = r#"
+default_profile: p
+models: { m: { rank: 1, context_window: 1000, max_output: 100 } }
+tiers: { small: { model: m } }
+profiles:
+  p: { default_tier: small, rules: [ { name: r, when: { last_user_message: "(" }, tier: small } ] }
+"#;
+        assert!(RouterConfig::from_yaml(bad_regex).is_err());
+        let typo = r#"
+default_profile: p
+models: { m: { rank: 1, context_window: 1000, max_output: 100 } }
+tiers: { small: { model: m } }
+profiles:
+  p: { default_tier: small, rules: [ { name: r, when: { context_token: { min: 1 } }, tier: small } ] }
+"#;
+        assert!(
+            RouterConfig::from_yaml(typo).is_err(),
+            "typos in conditions must not be silently ignored"
+        );
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "router-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "llm-router"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+router-core = { path = "../router-core" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

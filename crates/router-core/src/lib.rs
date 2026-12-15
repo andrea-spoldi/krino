@@ -1,0 +1,19 @@
+//! router-core: the reusable core of the LLM router.
+//!
+//! Step 1 (this version) is a transparent observation proxy: every request is
+//! forwarded to the upstream Anthropic API byte-for-byte, while the proxy
+//! extracts request features and response usage and logs them to SQLite.
+//! No routing decision is applied yet.
+
+pub mod config;
+pub mod features;
+pub mod proxy;
+pub mod report;
+pub mod router_config;
+pub mod routing;
+pub mod store;
+pub mod usage;
+
+pub use config::ProxyConfig;
+pub use proxy::{build_router, AppState};
+pub use store::{LogRecord, Store, StoreHandle};

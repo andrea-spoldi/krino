@@ -1,0 +1,92 @@
+# llm-router configuration (Step 2: shadow routing).
+# Copy to router.yaml and adjust. Check context windows, output limits and
+# prices against Anthropic's documentation: the values here are placeholders.
+
+# Profile used when the client asks for a concrete model (e.g. Claude Code
+# asking for claude-opus-5-5). A client can pick a profile explicitly by
+# requesting the model name "router/<profile>".
+default_profile: bilanciato
+
+models:
+  claude-haiku-5-5:
+    rank: 1
+    context_window: 200000
+    max_output: 64000
+    thinking: true
+    # price: { input: 0.0, output: 0.0, cache_write: 0.0, cache_read: 0.0 }  # USD per MTok
+  claude-sonnet-5-5:
+    rank: 2
+    context_window: 200000
+    max_output: 64000
+    thinking: true
+    # price: { input: 0.0, output: 0.0, cache_write: 0.0, cache_read: 0.0 }
+  claude-opus-5-5:
+    rank: 3
+    context_window: 200000
+    max_output: 32000
+    thinking: true
+    # price: { input: 0.0, output: 0.0, cache_write: 0.0, cache_read: 0.0 }
+
+# Ranks for requested models that are not in the catalog (older versions,
+# dated ids). Longest matching prefix wins.
+families:
+  claude-haiku: 1
+  claude-sonnet: 2
+  claude-opus: 3
+
+# A tier is a model plus how much it may think.
+tiers:
+  small:        { model: claude-haiku-5-5 }
+  medium:       { model: claude-sonnet-5-5 }
+  medium_think: { model: claude-sonnet-5-5, thinking_budget: 16000 }
+  large:        { model: claude-opus-5-5, thinking_budget: 24000 }
+
+session:
+  ttl_minutes: 120
+
+profiles:
+  bilanciato:
+    # honor | override | downgrade_only
+    client_model_policy: downgrade_only
+    sticky: true            # one model per conversation: protects the prompt cache
+    allow_escalation: true  # a later turn may move the session up, never down
+    default_tier: medium
+    # First matching rule wins. All conditions inside `when` must hold.
+    # Regexes are case-insensitive. `last_user_message` is the last text the
+    # human typed (tool results are ignored).
+    rules:
+      - name: contesto-enorme
+        when: { context_tokens: { min: 150000 } }
+        tier: large
+      - name: richiesta-gia-piccola
+        when: { requested_model: "haiku" }
+        tier: small
+      - name: chiamata-di-servizio
+        when: { tools: false, max_tokens: { max: 1024 } }
+        tier: small
+      - name: architettura
+        when: { last_user_message: "architettur|trade-?off|design|migrazion|strategi" }
+        tier: large
+      - name: debug
+        when: { last_user_message: "bug|errore|error|traceback|stack trace|non funziona|crash" }
+        tier: medium_think
+      - name: domande-semplici
+        when: { last_user_message: "^(spiega|cosa fa|riassumi|elenca|explain|what does|summari[sz]e|list)\\b", context_tokens: { max: 30000 } }
+        tier: small
+
+  risparmio:
+    client_model_policy: override
+    sticky: true
+    allow_escalation: true
+    default_tier: small
+    rules:
+      - name: contesto-enorme
+        when: { context_tokens: { min: 150000 } }
+        tier: large
+      - name: debug-o-design
+        when: { last_user_message: "bug|errore|error|traceback|architettur|design" }
+        tier: medium
+
+  qualita:
+    client_model_policy: honor
+    default_tier: large

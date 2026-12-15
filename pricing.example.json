@@ -1,0 +1,7 @@
+{
+  "models": {
+    "claude-haiku":  { "input": 0.0, "output": 0.0, "cache_write": 0.0, "cache_read": 0.0 },
+    "claude-sonnet": { "input": 0.0, "output": 0.0, "cache_write": 0.0, "cache_read": 0.0 },
+    "claude-opus":   { "input": 0.0, "output": 0.0, "cache_write": 0.0, "cache_read": 0.0 }
+  }
+}

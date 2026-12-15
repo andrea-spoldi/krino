@@ -1,0 +1,526 @@
+//! Aggregations over the request log, answering the Step 1 questions:
+//! auth mode, endpoints and betas in use, models chosen by the client, where
+//! the tokens (and money) go, cache effectiveness, and session identification.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+
+/// USD per million tokens. Fill from Anthropic's pricing page.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
+pub struct Price {
+    pub input: f64,
+    pub output: f64,
+    pub cache_write: f64,
+    pub cache_read: f64,
+}
+
+/// Model-name prefix -> price. The longest matching prefix wins, so
+/// "claude-opus-5" covers dated variants.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Pricing {
+    pub models: BTreeMap<String, Price>,
+}
+
+impl Pricing {
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("reading pricing file {}", path.display()))?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    /// Adds the prices declared in the router config's model catalog.
+    /// Entries already present (e.g. from a pricing file) take precedence.
+    pub fn merge_router_config(&mut self, cfg: &crate::router_config::RouterConfig) {
+        for (name, m) in &cfg.models {
+            if let Some(p) = m.price {
+                self.models.entry(name.clone()).or_insert(p);
+            }
+        }
+    }
+
+    pub fn cost(
+        &self,
+        model: &str,
+        input: i64,
+        output: i64,
+        cache_write: i64,
+        cache_read: i64,
+    ) -> Option<f64> {
+        self.lookup(model).map(|p| {
+            (input as f64 * p.input
+                + output as f64 * p.output
+                + cache_write as f64 * p.cache_write
+                + cache_read as f64 * p.cache_read)
+                / 1_000_000.0
+        })
+    }
+
+    pub fn lookup(&self, model: &str) -> Option<Price> {
+        self.models
+            .iter()
+            .filter(|(prefix, _)| model.starts_with(prefix.as_str()))
+            .max_by_key(|(prefix, _)| prefix.len())
+            .map(|(_, p)| *p)
+    }
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct ModelRow {
+    pub model: String,
+    pub requests: i64,
+    pub input: i64,
+    pub output: i64,
+    pub cache_write: i64,
+    pub cache_read: i64,
+    /// cache_read / (input + cache_write + cache_read)
+    pub cache_hit_ratio: f64,
+    pub avg_ttfb_ms: Option<f64>,
+    pub avg_total_ms: Option<f64>,
+    pub cost_usd: Option<f64>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct CountRow {
+    pub key: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct SessionRow {
+    pub session_key: String,
+    pub requests: i64,
+    pub models: i64,
+    pub total_tokens: i64,
+    pub first_ts_ms: i64,
+    pub last_ts_ms: i64,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct MatrixRow {
+    pub actual: String,
+    pub shadow: String,
+    pub count: i64,
+}
+
+/// Shadow routing outcome: what the router would have done, and at what cost.
+#[derive(Debug, Default, Serialize)]
+pub struct ShadowReport {
+    pub requests: i64,
+    /// Requests where the shadow model differs from the model actually used.
+    pub changed: i64,
+    pub matrix: Vec<MatrixRow>,
+    pub by_rule: Vec<CountRow>,
+    /// Times the shadow model changed inside a session (each costs a cache rewrite).
+    pub session_switches: i64,
+    /// Requests where both the actual and the shadow model have a price.
+    pub priced_requests: i64,
+    pub actual_cost_usd: Option<f64>,
+    pub shadow_cost_usd: Option<f64>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Report {
+    pub since_ms: i64,
+    pub total_requests: i64,
+    pub errors: i64,
+    pub incomplete: i64,
+    pub by_model: Vec<ModelRow>,
+    pub by_path: Vec<CountRow>,
+    pub by_client: Vec<CountRow>,
+    pub by_auth: Vec<CountRow>,
+    pub betas: Vec<CountRow>,
+    pub stop_reasons: Vec<CountRow>,
+    pub error_types: Vec<CountRow>,
+    pub distinct_sessions: i64,
+    pub sessions_with_model_switch: i64,
+    pub top_sessions: Vec<SessionRow>,
+    pub total_cost_usd: Option<f64>,
+    pub shadow: Option<ShadowReport>,
+}
+
+fn counts(conn: &Connection, sql: &str, since: i64) -> Result<Vec<CountRow>> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt
+        .query_map(params![since], |r| {
+            Ok(CountRow {
+                key: r
+                    .get::<_, Option<String>>(0)?
+                    .unwrap_or_else(|| "(none)".into()),
+                count: r.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub fn build(conn: &Connection, since_ms: i64, pricing: Option<&Pricing>) -> Result<Report> {
+    let mut rep = Report {
+        since_ms,
+        ..Default::default()
+    };
+
+    (rep.total_requests, rep.errors, rep.incomplete) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(status >= 400),0), COALESCE(SUM(completed = 0),0)
+         FROM requests WHERE ts_ms >= ?1",
+        params![since_ms],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+
+    // Only Messages calls carry token usage worth aggregating.
+    let mut stmt = conn.prepare(
+        "SELECT COALESCE(response_model, requested_model, '(unknown)') AS m,
+                COUNT(*),
+                COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+                COALESCE(SUM(cache_creation_tokens),0), COALESCE(SUM(cache_read_tokens),0),
+                AVG(ttfb_ms), AVG(total_ms)
+         FROM requests
+         WHERE ts_ms >= ?1 AND path = '/v1/messages'
+         GROUP BY m ORDER BY COUNT(*) DESC",
+    )?;
+    let mut total_cost = 0.0;
+    let mut any_cost = false;
+    rep.by_model = stmt
+        .query_map(params![since_ms], |r| {
+            Ok(ModelRow {
+                model: r.get(0)?,
+                requests: r.get(1)?,
+                input: r.get(2)?,
+                output: r.get(3)?,
+                cache_write: r.get(4)?,
+                cache_read: r.get(5)?,
+                avg_ttfb_ms: r.get(6)?,
+                avg_total_ms: r.get(7)?,
+                ..Default::default()
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for row in &mut rep.by_model {
+        let denom = (row.input + row.cache_write + row.cache_read) as f64;
+        row.cache_hit_ratio = if denom > 0.0 {
+            row.cache_read as f64 / denom
+        } else {
+            0.0
+        };
+        if let Some(c) = pricing.and_then(|p| {
+            p.cost(
+                &row.model,
+                row.input,
+                row.output,
+                row.cache_write,
+                row.cache_read,
+            )
+        }) {
+            row.cost_usd = Some(c);
+            total_cost += c;
+            any_cost = true;
+        }
+    }
+    rep.total_cost_usd = any_cost.then_some(total_cost);
+
+    rep.by_path = counts(conn,
+        "SELECT method || ' ' || path, COUNT(*) FROM requests WHERE ts_ms >= ?1 GROUP BY 1 ORDER BY 2 DESC", since_ms)?;
+    rep.by_client = counts(conn,
+        "SELECT user_agent, COUNT(*) FROM requests WHERE ts_ms >= ?1 GROUP BY 1 ORDER BY 2 DESC LIMIT 10", since_ms)?;
+    rep.by_auth = counts(
+        conn,
+        "SELECT auth_kind, COUNT(*) FROM requests WHERE ts_ms >= ?1 GROUP BY 1 ORDER BY 2 DESC",
+        since_ms,
+    )?;
+    rep.betas = counts(conn,
+        "SELECT anthropic_beta, COUNT(*) FROM requests WHERE ts_ms >= ?1 AND anthropic_beta IS NOT NULL GROUP BY 1 ORDER BY 2 DESC", since_ms)?;
+    rep.stop_reasons = counts(conn,
+        "SELECT stop_reason, COUNT(*) FROM requests WHERE ts_ms >= ?1 AND path = '/v1/messages' GROUP BY 1 ORDER BY 2 DESC", since_ms)?;
+    rep.error_types = counts(conn,
+        "SELECT COALESCE(error_type, 'http_' || status), COUNT(*) FROM requests WHERE ts_ms >= ?1 AND status >= 400 GROUP BY 1 ORDER BY 2 DESC", since_ms)?;
+
+    (rep.distinct_sessions, rep.sessions_with_model_switch) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(n_models > 1),0) FROM (
+             SELECT session_key, COUNT(DISTINCT COALESCE(response_model, requested_model)) AS n_models
+             FROM requests WHERE ts_ms >= ?1 AND session_key IS NOT NULL AND path = '/v1/messages'
+             GROUP BY session_key)",
+        params![since_ms],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+
+    let mut stmt = conn.prepare(
+        "SELECT session_key, COUNT(*),
+                COUNT(DISTINCT COALESCE(response_model, requested_model)),
+                COALESCE(SUM(COALESCE(input_tokens,0) + COALESCE(output_tokens,0)
+                           + COALESCE(cache_creation_tokens,0) + COALESCE(cache_read_tokens,0)),0) AS tot,
+                MIN(ts_ms), MAX(ts_ms)
+         FROM requests
+         WHERE ts_ms >= ?1 AND session_key IS NOT NULL AND path = '/v1/messages'
+         GROUP BY session_key ORDER BY tot DESC LIMIT 10",
+    )?;
+    rep.top_sessions = stmt
+        .query_map(params![since_ms], |r| {
+            Ok(SessionRow {
+                session_key: r.get(0)?,
+                requests: r.get(1)?,
+                models: r.get(2)?,
+                total_tokens: r.get(3)?,
+                first_ts_ms: r.get(4)?,
+                last_ts_ms: r.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    rep.shadow = shadow(conn, since_ms, pricing)?;
+    Ok(rep)
+}
+
+/// Estimates the cost the shadow decisions would have had.
+///
+/// Token counts are taken from the real response and priced at the shadow
+/// model's rates (assumes a similar output length). When the shadow model
+/// changes inside a session, that request's cache reads are priced as cache
+/// writes, because the new model would have had to rebuild the cache.
+fn shadow(
+    conn: &Connection,
+    since_ms: i64,
+    pricing: Option<&Pricing>,
+) -> Result<Option<ShadowReport>> {
+    let mut stmt = conn.prepare(
+        "SELECT COALESCE(session_key, id), COALESCE(response_model, requested_model, '(unknown)'),
+                shadow_model, COALESCE(shadow_rule, '?'),
+                COALESCE(input_tokens,0), COALESCE(output_tokens,0),
+                COALESCE(cache_creation_tokens,0), COALESCE(cache_read_tokens,0)
+         FROM requests
+         WHERE ts_ms >= ?1 AND path = '/v1/messages' AND shadow_model IS NOT NULL AND status < 400
+         ORDER BY COALESCE(session_key, id), ts_ms",
+    )?;
+    type Row = (String, String, String, String, i64, i64, i64, i64);
+    let rows: Vec<Row> = stmt
+        .query_map(params![since_ms], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+
+    let mut out = ShadowReport::default();
+    let mut matrix: BTreeMap<(String, String), i64> = BTreeMap::new();
+    let mut rules: BTreeMap<String, i64> = BTreeMap::new();
+    let (mut actual_cost, mut shadow_cost) = (0.0, 0.0);
+    let mut prev: Option<(String, String)> = None; // (session, shadow model)
+
+    for (session, actual, shadow_model, rule, inp, outp, cw, cr) in rows {
+        out.requests += 1;
+        if shadow_model != actual {
+            out.changed += 1;
+        }
+        *matrix
+            .entry((actual.clone(), shadow_model.clone()))
+            .or_default() += 1;
+        *rules.entry(rule).or_default() += 1;
+
+        let switched = matches!(&prev, Some((s, m)) if *s == session && *m != shadow_model);
+        if switched {
+            out.session_switches += 1;
+        }
+        let (s_cw, s_cr) = if switched { (cw + cr, 0) } else { (cw, cr) };
+        if let Some(p) = pricing {
+            if let (Some(a), Some(sc)) = (
+                p.cost(&actual, inp, outp, cw, cr),
+                p.cost(&shadow_model, inp, outp, s_cw, s_cr),
+            ) {
+                out.priced_requests += 1;
+                actual_cost += a;
+                shadow_cost += sc;
+            }
+        }
+        prev = Some((session, shadow_model));
+    }
+
+    out.matrix = matrix
+        .into_iter()
+        .map(|((actual, shadow), count)| MatrixRow {
+            actual,
+            shadow,
+            count,
+        })
+        .collect();
+    out.matrix.sort_by_key(|m| std::cmp::Reverse(m.count));
+    out.by_rule = rules
+        .into_iter()
+        .map(|(key, count)| CountRow { key, count })
+        .collect();
+    out.by_rule.sort_by_key(|r| std::cmp::Reverse(r.count));
+    if out.priced_requests > 0 {
+        out.actual_cost_usd = Some(actual_cost);
+        out.shadow_cost_usd = Some(shadow_cost);
+    }
+    Ok(Some(out))
+}
+
+/// Human-readable rendering for the terminal.
+pub fn render(rep: &Report) -> String {
+    use std::fmt::Write;
+    let mut o = String::new();
+    let _ = writeln!(o, "== llm-router report ==");
+    let _ = writeln!(
+        o,
+        "requests: {}   errors (>=400): {}   incomplete: {}",
+        rep.total_requests, rep.errors, rep.incomplete
+    );
+    if let Some(c) = rep.total_cost_usd {
+        let _ = writeln!(o, "estimated cost: ${c:.4}");
+    }
+
+    let _ = writeln!(o, "\n-- /v1/messages by model --");
+    let _ = writeln!(
+        o,
+        "{:<32} {:>6} {:>11} {:>10} {:>11} {:>12} {:>6} {:>8} {:>9} {:>10}",
+        "model",
+        "reqs",
+        "input",
+        "output",
+        "cache_wr",
+        "cache_rd",
+        "hit%",
+        "ttfb_ms",
+        "total_ms",
+        "cost$"
+    );
+    for m in &rep.by_model {
+        let _ = writeln!(
+            o,
+            "{:<32} {:>6} {:>11} {:>10} {:>11} {:>12} {:>5.1}% {:>8} {:>9} {:>10}",
+            truncate(&m.model, 32),
+            m.requests,
+            m.input,
+            m.output,
+            m.cache_write,
+            m.cache_read,
+            m.cache_hit_ratio * 100.0,
+            m.avg_ttfb_ms
+                .map(|v| format!("{v:.0}"))
+                .unwrap_or_else(|| "-".into()),
+            m.avg_total_ms
+                .map(|v| format!("{v:.0}"))
+                .unwrap_or_else(|| "-".into()),
+            m.cost_usd
+                .map(|v| format!("{v:.4}"))
+                .unwrap_or_else(|| "-".into()),
+        );
+    }
+
+    let sections: [(&str, &Vec<CountRow>); 6] = [
+        ("endpoints", &rep.by_path),
+        ("clients (user-agent)", &rep.by_client),
+        ("auth kind", &rep.by_auth),
+        ("anthropic-beta values", &rep.betas),
+        ("stop reasons", &rep.stop_reasons),
+        ("errors", &rep.error_types),
+    ];
+    for (title, rows) in sections {
+        let _ = writeln!(o, "\n-- {title} --");
+        if rows.is_empty() {
+            let _ = writeln!(o, "(none)");
+        }
+        for r in rows {
+            let _ = writeln!(o, "{:>6}  {}", r.count, truncate(&r.key, 110));
+        }
+    }
+
+    let _ = writeln!(
+        o,
+        "\n-- sessions --\ndistinct session keys: {}   with >1 model: {}",
+        rep.distinct_sessions, rep.sessions_with_model_switch
+    );
+    for srow in &rep.top_sessions {
+        let mins = (srow.last_ts_ms - srow.first_ts_ms) as f64 / 60_000.0;
+        let _ = writeln!(
+            o,
+            "{}  reqs={:<5} models={} tokens={:<10} span={:.1}min",
+            srow.session_key, srow.requests, srow.models, srow.total_tokens, mins
+        );
+    }
+    if let Some(sh) = &rep.shadow {
+        let _ = writeln!(o, "\n-- shadow routing --");
+        let _ = writeln!(
+            o,
+            "requests: {}   would change model: {} ({:.0}%)   switches inside sessions: {}",
+            sh.requests,
+            sh.changed,
+            100.0 * sh.changed as f64 / sh.requests.max(1) as f64,
+            sh.session_switches
+        );
+        match (sh.actual_cost_usd, sh.shadow_cost_usd) {
+            (Some(a), Some(s)) => {
+                let delta = if a > 0.0 { (s - a) / a * 100.0 } else { 0.0 };
+                let _ = writeln!(
+                    o,
+                    "cost on {} priced requests: actual ${a:.4}  shadow ${s:.4}  ({delta:+.1}%)",
+                    sh.priced_requests
+                );
+            }
+            _ => {
+                let _ = writeln!(
+                    o,
+                    "cost: add prices to router.yaml (models.*.price) or pass --pricing"
+                );
+            }
+        }
+        let _ = writeln!(o, "actual -> shadow:");
+        for m in &sh.matrix {
+            let _ = writeln!(o, "{:>6}  {} -> {}", m.count, m.actual, m.shadow);
+        }
+        let _ = writeln!(o, "by rule:");
+        for r in &sh.by_rule {
+            let _ = writeln!(o, "{:>6}  {}", r.count, r.key);
+        }
+    }
+    o
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        let mut t: String = s.chars().take(n - 1).collect();
+        t.push('…');
+        t
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn longest_prefix_wins() {
+        let mut p = Pricing::default();
+        p.models.insert(
+            "claude-opus".into(),
+            Price {
+                input: 1.0,
+                ..Default::default()
+            },
+        );
+        p.models.insert(
+            "claude-opus-5-5".into(),
+            Price {
+                input: 2.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(p.lookup("claude-opus-5-5-20260101").unwrap().input, 2.0);
+        assert_eq!(p.lookup("claude-opus-4").unwrap().input, 1.0);
+        assert!(p.lookup("claude-haiku-5-5").is_none());
+    }
+}
