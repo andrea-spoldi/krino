@@ -1,6 +1,12 @@
 # llm-router configuration (Step 2: shadow routing).
-# Copy to router.yaml and adjust. Check context windows, output limits and
-# prices against Anthropic's documentation: the values here are placeholders.
+# Copy to router.yaml and adjust.
+# Limits and prices from Anthropic's docs as of 2026-12-15:
+#   https://platform.claude.com/docs/en/about-claude/pricing
+#   https://platform.claude.com/docs/en/models/opus-5-5/overview (and sonnet-5-5, haiku-5-5)
+# Prices are USD per million tokens; cache_write is the 5-minute rate.
+# Note: the 5.5 models use adaptive thinking (always on for Opus 5.5) and
+# tie thinking blocks to the model: switching model mid-conversation is not
+# only expensive, it can break requests. Keep `sticky: true`.
 
 # Profile used when the client asks for a concrete model (e.g. Claude Code
 # asking for claude-opus-5-5). A client can pick a profile explicitly by
@@ -10,22 +16,28 @@ default_profile: bilanciato
 models:
   claude-haiku-5-5:
     rank: 1
-    context_window: 200000
-    max_output: 64000
+    context_window: 1000000
+    max_output: 128000
     thinking: true
-    # price: { input: 0.0, output: 0.0, cache_write: 0.0, cache_read: 0.0 }  # USD per MTok
+    # Two bands: prompts above 100k tokens (input + cache reads + cache writes) cost 5x.
+    price:
+      input: 0.10
+      output: 0.50
+      cache_write: 0.125
+      cache_read: 0.01
+      long_context: { above_tokens: 100000, input: 0.50, output: 2.50, cache_write: 0.625, cache_read: 0.05 }
   claude-sonnet-5-5:
     rank: 2
-    context_window: 200000
-    max_output: 64000
+    context_window: 1000000
+    max_output: 128000
     thinking: true
-    # price: { input: 0.0, output: 0.0, cache_write: 0.0, cache_read: 0.0 }
+    price: { input: 2.00, output: 10.00, cache_write: 2.50, cache_read: 0.10 }
   claude-opus-5-5:
     rank: 3
-    context_window: 200000
-    max_output: 32000
+    context_window: 1000000
+    max_output: 128000
     thinking: true
-    # price: { input: 0.0, output: 0.0, cache_write: 0.0, cache_read: 0.0 }
+    price: { input: 4.00, output: 20.00, cache_write: 5.00, cache_read: 0.20 }
 
 # Ranks for requested models that are not in the catalog (older versions,
 # dated ids). Longest matching prefix wins.

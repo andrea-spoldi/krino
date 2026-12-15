@@ -1,0 +1,55 @@
+# llm-router
+
+Local proxy between IDE/agents and the Anthropic API that picks the Claude model per task.
+MVP scope: Anthropic only, routing among Claude models (Haiku / Sonnet / Opus).
+
+## Status
+- Step 1 ✅ observation proxy: byte-for-byte pass-through, SSE usage tee, SQLite log, `report`
+- Step 2 ✅ shadow routing: YAML rules engine, decisions logged but NOT applied
+- Step 3 ⏳ active routing: rewrite `model`, adapt params (max_tokens, thinking, betas), 429/5xx fallback, `router/*` in `/v1/models`
+- Then: Tauri 2 app (`crates/router-app`) on top of `router-core`
+
+## Stack
+Rust 2021, Cargo workspace. axum 0.8 + reqwest 0.12 (rustls), tokio, rusqlite (bundled), serde_yaml, regex, clap.
+
+## Layout
+- `crates/router-core` — library: `proxy` (forward + tee), `features`, `usage` (SSE parser), `router_config` + `routing` (rules engine), `store` (SQLite + migrations), `report`
+- `crates/router-cli` — binary `llm-router`: `serve`, `report`, `check-config`, `explain`
+- `router.example.yaml` — reference config; a unit test loads it, keep it valid
+
+## Commands
+- Build: `cargo build`
+- Test: `cargo test` (unit + e2e against a fake Anthropic upstream in `crates/router-core/tests/proxy_e2e.rs`)
+- Lint/format: `cargo clippy --all-targets` and `cargo fmt` — must be clean before finishing
+- Run (shadow): `cargo run -p router-cli -- serve --mode shadow --config router.yaml --db ~/.llm-router/log.db`
+- Try a rule: `cargo run -p router-cli -- explain --config router.example.yaml body.json`
+- Report: `cargo run -p router-cli -- report --db ~/.llm-router/log.db --config router.yaml`
+
+## Invariants (do not break)
+- Outside active routing, the request body is forwarded **exactly** as received: never re-serialize it. Unknown fields and betas must reach Anthropic untouched (there is an e2e test for this).
+- Forward all headers except hop-by-hop and `accept-encoding`; forward all paths, not just `/v1/messages`.
+- Never store credentials (only `auth_kind`). Never store prompt text unless `--log-prompts`. Hash system prompt, session key and `metadata.user_id`.
+- Listen on loopback only unless `--allow-remote`.
+- Changing a model mid-session is expensive (prompt cache is per model): keep sticky sessions on by default and never route a session downward.
+- `router-core` must stay UI-agnostic: no Tauri or CLI dependencies in it.
+
+## Guardrails
+- DB schema: never alter or drop existing columns. New columns go in `ADDED_COLUMNS` in `store.rs` (applied automatically to old databases); add a migration test.
+- Don't hardcode model limits or prices in code: they live in `router.example.yaml` / `pricing.example.json`, sourced from Anthropic's pricing and model pages (dated in the file header). Update the date when you refresh them.
+- Config structs use `deny_unknown_fields`: a typo must fail loudly. Keep it that way for new fields.
+- Ask before adding dependencies or changing the public API of `router-core`.
+- Never push to main or force push without asking.
+
+## Conventions
+- Code, comments and log messages in English; README in Italian.
+- Every new rule condition or routing behaviour gets a unit test in `routing.rs`; every proxy behaviour gets an e2e test.
+- Log one info line per request (`log_line` in `proxy.rs`); details at debug level.
+
+## Reference docs
+- Usage, config reference, cost-estimate assumptions: @README.md
+- Example config with all profiles and rules: @router.example.yaml
+
+## Keeping this current
+- Update **Status** when a step is completed.
+- When you get corrected twice on the same thing, propose adding a line here.
+- Use /memory to edit this file directly.

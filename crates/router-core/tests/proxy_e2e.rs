@@ -481,6 +481,7 @@ fn shadow_cost_includes_session_switch_penalty() {
         output: 0.0,
         cache_write: cw,
         cache_read: cr,
+        long_context: None,
     };
     p.models
         .insert("claude-opus-5-5".into(), price(10.0, 100.0));

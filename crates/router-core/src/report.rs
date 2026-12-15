@@ -10,12 +10,44 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 /// USD per million tokens. Fill from Anthropic's pricing page.
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
+/// `cache_write` is the 5-minute cache write rate.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Price {
     pub input: f64,
     pub output: f64,
     pub cache_write: f64,
     pub cache_read: f64,
+    /// Higher rates for requests whose prompt (input + cache writes + cache
+    /// reads) exceeds a threshold, e.g. Claude Haiku 5.5 above 100k tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_context: Option<LongContextPrice>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LongContextPrice {
+    pub above_tokens: u64,
+    pub input: f64,
+    pub output: f64,
+    pub cache_write: f64,
+    pub cache_read: f64,
+}
+
+impl Price {
+    /// Cost in USD of one request. The long-context band is chosen per
+    /// request, so callers must not pass aggregated token counts.
+    pub fn request_cost(&self, input: i64, output: i64, cache_write: i64, cache_read: i64) -> f64 {
+        let prompt = (input + cache_write + cache_read).max(0) as u64;
+        let (i, o, cw, cr) = match self.long_context {
+            Some(lc) if prompt > lc.above_tokens => {
+                (lc.input, lc.output, lc.cache_write, lc.cache_read)
+            }
+            _ => (self.input, self.output, self.cache_write, self.cache_read),
+        };
+        (input as f64 * i + output as f64 * o + cache_write as f64 * cw + cache_read as f64 * cr)
+            / 1_000_000.0
+    }
 }
 
 /// Model-name prefix -> price. The longest matching prefix wins, so
@@ -42,6 +74,7 @@ impl Pricing {
         }
     }
 
+    /// Cost of one request (see [`Price::request_cost`]).
     pub fn cost(
         &self,
         model: &str,
@@ -50,13 +83,8 @@ impl Pricing {
         cache_write: i64,
         cache_read: i64,
     ) -> Option<f64> {
-        self.lookup(model).map(|p| {
-            (input as f64 * p.input
-                + output as f64 * p.output
-                + cache_write as f64 * p.cache_write
-                + cache_read as f64 * p.cache_read)
-                / 1_000_000.0
-        })
+        self.lookup(model)
+            .map(|p| p.request_cost(input, output, cache_write, cache_read))
     }
 
     pub fn lookup(&self, model: &str) -> Option<Price> {
@@ -181,8 +209,6 @@ pub fn build(conn: &Connection, since_ms: i64, pricing: Option<&Pricing>) -> Res
          WHERE ts_ms >= ?1 AND path = '/v1/messages'
          GROUP BY m ORDER BY COUNT(*) DESC",
     )?;
-    let mut total_cost = 0.0;
-    let mut any_cost = false;
     rep.by_model = stmt
         .query_map(params![since_ms], |r| {
             Ok(ModelRow {
@@ -198,6 +224,24 @@ pub fn build(conn: &Connection, since_ms: i64, pricing: Option<&Pricing>) -> Res
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    // Costs are computed request by request: long-context price bands apply
+    // per request, so pricing aggregated totals would be wrong.
+    let mut costs: BTreeMap<String, f64> = BTreeMap::new();
+    if let Some(p) = pricing {
+        let mut stmt = conn.prepare(
+            "SELECT COALESCE(response_model, requested_model, '(unknown)'),
+                    COALESCE(input_tokens,0), COALESCE(output_tokens,0),
+                    COALESCE(cache_creation_tokens,0), COALESCE(cache_read_tokens,0)
+             FROM requests WHERE ts_ms >= ?1 AND path = '/v1/messages'",
+        )?;
+        let mut rows = stmt.query(params![since_ms])?;
+        while let Some(r) = rows.next()? {
+            let model: String = r.get(0)?;
+            if let Some(c) = p.cost(&model, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?) {
+                *costs.entry(model).or_default() += c;
+            }
+        }
+    }
     for row in &mut rep.by_model {
         let denom = (row.input + row.cache_write + row.cache_read) as f64;
         row.cache_hit_ratio = if denom > 0.0 {
@@ -205,21 +249,9 @@ pub fn build(conn: &Connection, since_ms: i64, pricing: Option<&Pricing>) -> Res
         } else {
             0.0
         };
-        if let Some(c) = pricing.and_then(|p| {
-            p.cost(
-                &row.model,
-                row.input,
-                row.output,
-                row.cache_write,
-                row.cache_read,
-            )
-        }) {
-            row.cost_usd = Some(c);
-            total_cost += c;
-            any_cost = true;
-        }
+        row.cost_usd = costs.get(&row.model).copied();
     }
-    rep.total_cost_usd = any_cost.then_some(total_cost);
+    rep.total_cost_usd = (!costs.is_empty()).then(|| costs.values().sum());
 
     rep.by_path = counts(conn,
         "SELECT method || ' ' || path, COUNT(*) FROM requests WHERE ts_ms >= ?1 GROUP BY 1 ORDER BY 2 DESC", since_ms)?;
@@ -501,6 +533,41 @@ fn truncate(s: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_context_band_is_applied_per_request() {
+        let p = Price {
+            input: 0.10,
+            output: 0.50,
+            cache_write: 0.125,
+            cache_read: 0.01,
+            long_context: Some(LongContextPrice {
+                above_tokens: 100_000,
+                input: 0.50,
+                output: 2.50,
+                cache_write: 0.625,
+                cache_read: 0.05,
+            }),
+        };
+        // 100k prompt tokens exactly: base band.
+        assert!((p.request_cost(100_000, 0, 0, 0) - 0.01).abs() < 1e-12);
+        // Cache reads count toward the threshold: 10k input + 95k cache read -> long band.
+        let c = p.request_cost(10_000, 1_000, 0, 95_000);
+        let expected = (10_000.0 * 0.50 + 1_000.0 * 2.50 + 95_000.0 * 0.05) / 1e6;
+        assert!((c - expected).abs() < 1e-12, "{c} vs {expected}");
+    }
+
+    #[test]
+    fn example_pricing_file_loads() {
+        let p: Pricing =
+            serde_json::from_str(include_str!("../../../pricing.example.json")).unwrap();
+        let opus = p.lookup("claude-opus-5-5").unwrap();
+        assert_eq!((opus.input, opus.cache_read), (4.0, 0.20));
+        // "claude-opus-5" must not shadow the longer "claude-opus-5-5" entry.
+        assert_eq!(p.lookup("claude-opus-5-5-20260922").unwrap().input, 4.0);
+        assert_eq!(p.lookup("claude-opus-5").unwrap().input, 5.0);
+        assert!(p.lookup("claude-haiku-5-5").unwrap().long_context.is_some());
+    }
 
     #[test]
     fn longest_prefix_wins() {

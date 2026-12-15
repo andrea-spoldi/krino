@@ -199,9 +199,30 @@ GROUP BY 1, 2, 3 ORDER BY 4 DESC;
 
 ## Prezzi
 
-`pricing.example.json` contiene solo la struttura con valori a zero: compilalo
-con i prezzi correnti (USD per milione di token) dalla pagina prezzi di
-Anthropic. Le chiavi sono prefissi del nome modello; vince il più lungo.
+I prezzi sono già compilati con i valori ufficiali di Anthropic al 15/12/2026
+([pagina prezzi](https://platform.claude.com/docs/en/about-claude/pricing)), in
+USD per milione di token:
+
+- in `router.yaml` (`models.*.price`) per i modelli del catalogo;
+- in `pricing.example.json` anche per modelli più vecchi che il client può
+  ancora chiedere (Opus 5, Sonnet 5, Haiku 4.5). Le chiavi sono prefissi del
+  nome modello; vince il più lungo. I prezzi del file `--pricing` hanno la
+  precedenza su quelli di `router.yaml`.
+
+Per avere il costo di tutto il traffico reale passa entrambi:
+`report --config router.yaml --pricing pricing.example.json`.
+
+Note sul calcolo:
+
+- **Haiku 5.5 ha due fasce**: se il prompt (input + letture e scritture del
+  cache) supera i 100k token, la richiesta paga il prezzo più alto
+  (`long_context`). Per questo i costi sono calcolati richiesta per richiesta.
+- `cache_write` è la tariffa del cache a 5 minuti. Se il client usa il cache
+  a 1 ora (2× l'input invece di 1,25×), il costo delle scritture risulta
+  sottostimato: la risposta di Anthropic distingue le due durate, ma il proxy
+  per ora non legge quel dettaglio.
+- Non sono gestiti fast mode, Batch API e il moltiplicatore 1,1× per
+  l'inferenza solo USA.
 
 ## Prossimo step
 
