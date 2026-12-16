@@ -21,6 +21,7 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-dialog = "2"
 specta = { version = "=2.0.0-rc.29", features = ["derive"] }
 tauri-specta = { version = "=2.0.0-rc.30", features = ["derive", "typescript"] }
 specta-typescript = "=0.0.16"

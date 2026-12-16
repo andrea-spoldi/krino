@@ -1,4 +1,4 @@
-import { createMemo, createSignal, For, Show } from "solid-js";
+import { createMemo, createSignal, For, Show, type JSX } from "solid-js";
 import type { ProxyStatus_Serialize as ProxyStatus, RequestEvent_Serialize as RequestEvent } from "./bindings";
 import { isError, isMessages, isRerouted, ms, shortModel, time, tokens, usd, wouldReroute } from "./format";
 
@@ -9,11 +9,12 @@ type Props = {
   onStart: () => void;
   onStop: () => void;
   onReload: () => void;
+  /** Launcher card, rendered below the requests. */
+  launcher: JSX.Element;
 };
 
 export default function Status(props: Props) {
   const [allEndpoints, setAllEndpoints] = createSignal(false);
-  const [copied, setCopied] = createSignal(false);
 
   const rows = createMemo(() => (allEndpoints() ? props.requests : props.requests.filter(isMessages)));
 
@@ -39,13 +40,6 @@ export default function Status(props: Props) {
       compared,
     };
   });
-
-  const launchCommand = () => `ANTHROPIC_BASE_URL=http://${props.status?.listen ?? "127.0.0.1:8787"} claude`;
-  const copy = async () => {
-    await navigator.clipboard.writeText(launchCommand());
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
-  };
 
   return (
     <>
@@ -187,18 +181,7 @@ export default function Status(props: Props) {
         </Show>
       </section>
 
-      <section class="card">
-        <h2>Use it from Claude Code</h2>
-        <p class="muted">Until the launcher is ready, start Claude Code from a terminal with:</p>
-        <div class="command">
-          <code>{launchCommand()}</code>
-          <button class="secondary small" onClick={copy}>{copied() ? "Copied" : "Copy"}</button>
-        </div>
-        <p class="muted small">
-          If your Claude Code <code>settings.json</code> sets <code>ANTHROPIC_BASE_URL</code> in its <code>env</code>{" "}
-          block, that value wins over the terminal. Check with <code>/status</code>.
-        </p>
-      </section>
+      {props.launcher}
     </>
   );
 }

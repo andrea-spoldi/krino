@@ -130,3 +130,13 @@ tr.row-error td { background: color-mix(in srgb, var(--err) 7%, transparent); }
 .tag.shadow { background: color-mix(in srgb, #5b8def 18%, transparent); color: #5b8def; }
 .tag.warn { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
 .tag.err { background: color-mix(in srgb, var(--err) 18%, transparent); color: var(--err); }
+
+.launcher { display: grid; gap: 12px; }
+.input-row { display: flex; gap: 8px; }
+.input-row input { flex: 1; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: -4px; }
+button.chip { background: transparent; color: var(--text); border: 1px solid var(--border); border-radius: 999px; padding: 3px 10px; font-weight: 500; font-size: 12px; }
+button.chip.active { border-color: var(--accent); color: var(--accent); }
+details { margin-top: 12px; }
+summary { cursor: pointer; }
+select:disabled { opacity: 0.6; }

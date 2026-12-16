@@ -3,12 +3,14 @@ import { listen } from "@tauri-apps/api/event";
 import {
   commands,
   type AppSettings_Serialize as AppSettings,
-  type ConfigReload,
+  type Notice as BackendNotice,
+  type ProfilesInfo,
   type ProxyStatus_Serialize as ProxyStatus,
   type RequestEvent_Serialize as RequestEvent,
 } from "./bindings";
 import Status from "./Status";
 import Settings from "./Settings";
+import Launcher from "./Launcher";
 
 const STATE_LABEL: Record<ProxyStatus["state"], string> = {
   running: "Running",
@@ -31,6 +33,14 @@ export default function App() {
   const [status, setStatus] = createSignal<ProxyStatus | null>(null);
   const [settings, setSettings] = createSignal<AppSettings | null>(null);
   const [requests, setRequests] = createSignal<RequestEvent[]>([]);
+  const [profiles, setProfiles] = createSignal<ProfilesInfo | null>(null);
+  const refreshProfiles = async () => {
+    try {
+      setProfiles(await commands.listProfiles());
+    } catch {
+      setProfiles(null); // invalid or missing config: the launcher falls back to the client's model
+    }
+  };
   const [busy, setBusy] = createSignal(false);
   const [notice, setNotice] = createSignal<Notice | null>(null);
 
@@ -45,13 +55,16 @@ export default function App() {
     const unlisteners = await Promise.all([
       listen<ProxyStatus>("proxy-status", (e) => setStatus(e.payload)),
       listen<RequestEvent>("request", (e) => setRequests((r) => [e.payload, ...r].slice(0, MAX_ROWS))),
-      listen<ConfigReload>("config-reloaded", (e) =>
-        show({ kind: e.payload.ok ? "ok" : "error", text: e.payload.message }),
-      ),
+      listen<BackendNotice>("notice", (e) => {
+        show({ kind: e.payload.ok ? "ok" : "error", text: e.payload.message });
+        refreshProfiles();
+      }),
+      listen<AppSettings>("settings-changed", (e) => setSettings(e.payload)),
     ]);
     onCleanup(() => unlisteners.forEach((u) => u()));
     setSettings(await commands.getSettings());
     setStatus(await commands.getStatus());
+    refreshProfiles();
     try {
       setRequests(await commands.recentRequests(200));
     } catch {
@@ -75,7 +88,7 @@ export default function App() {
   const reload = async () => {
     setBusy(true);
     try {
-      await commands.reloadConfig(); // the outcome arrives as a config-reloaded event
+      await commands.reloadConfig(); // the outcome arrives as a notice event
     } catch (e) {
       show({ kind: "error", text: errorText(e) });
     } finally {
@@ -120,6 +133,18 @@ export default function App() {
             onStart={() => run(commands.startProxy)}
             onStop={() => run(commands.stopProxy)}
             onReload={reload}
+            launcher={
+              <Show when={settings()}>
+                {(s) => (
+                  <Launcher
+                    status={status()}
+                    settings={s()}
+                    profiles={profiles()}
+                    onNotice={(ok, text) => show({ kind: ok ? "ok" : "error", text })}
+                  />
+                )}
+              </Show>
+            }
           />
         </Match>
         <Match when={page() === "settings" && settings()}>
@@ -128,7 +153,13 @@ export default function App() {
               settings={s()}
               busy={busy()}
               onChange={update}
-              onSave={() => run(() => commands.saveSettings(s()), "Settings saved.")}
+              onSave={() =>
+                run(async () => {
+                  const st = await commands.saveSettings(s());
+                  refreshProfiles();
+                  return st;
+                }, "Settings saved.")
+              }
             />
           )}
         </Match>

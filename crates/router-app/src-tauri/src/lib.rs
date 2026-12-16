@@ -1,23 +1,24 @@
 //! llm-router desktop app.
 //!
 //! Like Ollama's desktop app: it lives in the menu bar, runs the proxy in
-//! process, and (from Slice 2) launches Claude Code already pointed at it.
-//! Closing the window keeps the app (and the proxy) running; Quit stops both.
+//! process, and launches Claude Code already pointed at it. Closing the window
+//! keeps the app (and the proxy) running; Quit stops both.
 
 mod host;
+mod launcher;
 mod settings;
+mod tray;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::TrayIconBuilder;
+use router_core::events::RequestEvent;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent, Wry};
+use tauri_plugin_dialog::DialogExt;
 use tokio::sync::Mutex;
 
 use host::{ProxyHost, ProxyState, ProxyStatus};
-use router_core::events::RequestEvent;
-use serde::{Deserialize, Serialize};
-use settings::AppSettings;
+use settings::{AppSettings, LaunchModel};
 
 pub struct AppState {
     host: ProxyHost,
@@ -25,26 +26,48 @@ pub struct AppState {
     settings_path: PathBuf,
 }
 
-/// Tray menu items whose text follows the proxy state.
-struct TrayItems {
-    status: MenuItem<Wry>,
-    toggle: MenuItem<Wry>,
-}
-
 const STATUS_EVENT: &str = "proxy-status";
 const REQUEST_EVENT: &str = "request";
-const CONFIG_EVENT: &str = "config-reloaded";
+const NOTICE_EVENT: &str = "notice";
+const SETTINGS_EVENT: &str = "settings-changed";
+/// Recent folders kept in the settings.
+const MAX_RECENT_DIRS: usize = 8;
 
-/// Outcome of a router config reload, for the UI.
+/// A message for the UI (config reloads, launcher outcomes).
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
-pub struct ConfigReload {
+pub struct Notice {
     pub ok: bool,
     pub message: String,
 }
 
+/// Router profiles available to the launcher.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+pub struct ProfilesInfo {
+    pub profiles: Vec<String>,
+    pub default_profile: String,
+}
+
+pub(crate) fn notify(app: &AppHandle, ok: bool, message: String) {
+    let _ = app.emit(NOTICE_EVENT, Notice { ok, message });
+}
+
+/// Updates the menu and tells the window.
+pub(crate) fn publish(app: &AppHandle, st: &ProxyStatus) {
+    tray::update(app, st);
+    let _ = app.emit(STATUS_EVENT, st.clone());
+}
+
+pub(crate) fn show_main_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
 /// Starts the proxy and, if it runs in this process, forwards its live events
 /// (with cost estimates) to the window. The forwarder ends with the proxy.
-async fn start_and_forward(app: &AppHandle, s: &AppSettings) -> ProxyStatus {
+pub(crate) async fn start_and_forward(app: &AppHandle, s: &AppSettings) -> ProxyStatus {
     let state = app.state::<AppState>();
     let st = state.host.start(s).await;
     if let Some(mut rx) = state.host.subscribe().await {
@@ -83,39 +106,89 @@ fn watch_config(app: AppHandle) {
                 matches!(&last, Some((path, old)) if *path == current.0 && *old != current.1);
             last = Some(current);
             if changed && mtime.is_some() {
-                let outcome = match state.host.reload(&s).await {
-                    Ok(message) => ConfigReload { ok: true, message },
-                    Err(message) => ConfigReload { ok: false, message },
+                let (ok, message) = match state.host.reload(&s).await {
+                    Ok(m) => (true, m),
+                    Err(m) => (false, m),
                 };
-                tracing::info!(ok = outcome.ok, message = %outcome.message, "router config changed on disk");
-                let _ = app.emit(CONFIG_EVENT, outcome);
+                tracing::info!(ok, %message, "router config changed on disk");
+                notify(&app, ok, message);
             }
         }
     });
 }
 
-fn status_line(st: &ProxyStatus) -> String {
-    let mode = st.mode.as_deref().unwrap_or("-");
-    match st.state {
-        ProxyState::Running => format!("Proxy running ({mode}) on {}", st.listen),
-        ProxyState::External => format!("External proxy ({mode}) on {}", st.listen),
-        ProxyState::Stopped => "Proxy stopped".into(),
-        ProxyState::Error => "Proxy error: open the window for details".into(),
+/// Opens Claude Code in the configured terminal, pointed at the proxy.
+pub(crate) async fn launch(
+    app: &AppHandle,
+    dir: String,
+    choice: LaunchModel,
+) -> Result<String, String> {
+    let state = app.state::<AppState>();
+    let s = state.settings.lock().await.clone();
+    let st = state.host.status(&s).await;
+    if !matches!(st.state, ProxyState::Running | ProxyState::External) {
+        return Err("Start the proxy first: Claude Code would have nothing to connect to.".into());
     }
+    let active = st.mode.as_deref() == Some("active");
+    let model = match &choice {
+        LaunchModel::ClientModel => None,
+        LaunchModel::DefaultProfile if active => {
+            let rc = host::load_config(Path::new(&s.config_path))?;
+            Some(format!("router/{}", rc.default_profile))
+        }
+        // Outside active mode Claude Code keeps its own model.
+        LaunchModel::DefaultProfile => None,
+        LaunchModel::Profile { name } if active => Some(format!("router/{name}")),
+        LaunchModel::Profile { .. } => {
+            return Err(
+                "Router profiles are served only in active mode. Switch the mode in Settings, or launch with the client's model."
+                    .into(),
+            )
+        }
+    };
+
+    let path = PathBuf::from(&dir);
+    if !path.is_dir() {
+        return Err(format!("{dir} is not a folder"));
+    }
+    let base_url = format!("http://{}", st.listen);
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let overrides = launcher::find_overrides(&launcher::settings_files(&home, &path), &base_url);
+    if !overrides.is_empty() {
+        let list: Vec<String> = overrides
+            .iter()
+            .map(|o| format!("{} sets ANTHROPIC_BASE_URL={}", o.file.display(), o.value))
+            .collect();
+        return Err(format!(
+            "Claude Code would bypass the proxy: {}. Settings files win over the terminal environment; remove that entry or point it to {base_url}.",
+            list.join("; ")
+        ));
+    }
+
+    let plans = launcher::plans(s.terminal, &path, &base_url, model.as_deref());
+    let label = tauri::async_runtime::spawn_blocking(move || launcher::run(&plans))
+        .await
+        .map_err(|e| e.to_string())??;
+
+    // Remember the folder and the model choice.
+    let updated = {
+        let mut cur = state.settings.lock().await;
+        launcher::remember(&mut cur.recent_dirs, &dir, MAX_RECENT_DIRS);
+        cur.launch_model = choice;
+        cur.save(&state.settings_path)
+            .map_err(|e| format!("cannot save settings: {e:#}"))?;
+        cur.clone()
+    };
+    let _ = app.emit(SETTINGS_EVENT, updated);
+    tray::rebuild(app).await;
+
+    let model_note = model
+        .map(|m| format!(" with model {m}"))
+        .unwrap_or_default();
+    Ok(format!("Claude Code opened in {label}{model_note}: {dir}"))
 }
 
-/// Updates the tray and tells the window.
-fn publish(app: &AppHandle, st: &ProxyStatus) {
-    if let Some(items) = app.try_state::<TrayItems>() {
-        let _ = items.status.set_text(status_line(st));
-        let running = matches!(st.state, ProxyState::Running);
-        let _ = items
-            .toggle
-            .set_text(if running { "Stop proxy" } else { "Start proxy" });
-        let _ = items.toggle.set_enabled(st.state != ProxyState::External);
-    }
-    let _ = app.emit(STATUS_EVENT, st.clone());
-}
+// ---------------------------------------------------------------- commands
 
 #[tauri::command]
 async fn get_status(state: State<'_, AppState>) -> Result<ProxyStatus, String> {
@@ -145,6 +218,7 @@ async fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String>
 }
 
 /// Saves settings. A running proxy is restarted so they take effect.
+/// Launcher state (recent folders, model choice) is owned by the app and kept.
 #[tauri::command]
 async fn save_settings(
     app: AppHandle,
@@ -152,10 +226,19 @@ async fn save_settings(
     settings: AppSettings,
 ) -> Result<ProxyStatus, String> {
     settings.validate()?;
-    settings
-        .save(&state.settings_path)
-        .map_err(|e| format!("cannot save settings: {e:#}"))?;
-    *state.settings.lock().await = settings.clone();
+    let settings = {
+        let mut cur = state.settings.lock().await;
+        let merged = AppSettings {
+            recent_dirs: cur.recent_dirs.clone(),
+            launch_model: cur.launch_model.clone(),
+            ..settings
+        };
+        merged
+            .save(&state.settings_path)
+            .map_err(|e| format!("cannot save settings: {e:#}"))?;
+        *cur = merged.clone();
+        merged
+    };
     let st = if state.host.is_running().await {
         state.host.stop(&settings).await?;
         start_and_forward(&app, &settings).await
@@ -175,8 +258,7 @@ async fn recent_requests(
     let s = state.settings.lock().await.clone();
     let pricing = state.host.pricing();
     tauri::async_runtime::spawn_blocking(move || {
-        let conn = router_core::Store::open(std::path::Path::new(&s.db_path))
-            .map_err(|e| format!("{e:#}"))?;
+        let conn = router_core::Store::open(Path::new(&s.db_path)).map_err(|e| format!("{e:#}"))?;
         let mut events =
             router_core::events::recent(&conn, limit.min(1000)).map_err(|e| format!("{e:#}"))?;
         for ev in &mut events {
@@ -190,14 +272,52 @@ async fn recent_requests(
 
 /// Re-reads the router config and applies it without restarting the proxy.
 #[tauri::command]
-async fn reload_config(app: AppHandle, state: State<'_, AppState>) -> Result<ConfigReload, String> {
+async fn reload_config(app: AppHandle, state: State<'_, AppState>) -> Result<Notice, String> {
     let s = state.settings.lock().await.clone();
-    let outcome = match state.host.reload(&s).await {
-        Ok(message) => ConfigReload { ok: true, message },
-        Err(message) => ConfigReload { ok: false, message },
+    let notice = match state.host.reload(&s).await {
+        Ok(message) => Notice { ok: true, message },
+        Err(message) => Notice { ok: false, message },
     };
-    let _ = app.emit(CONFIG_EVENT, outcome.clone());
-    Ok(outcome)
+    notify(&app, notice.ok, notice.message.clone());
+    Ok(notice)
+}
+
+/// Profiles defined in the router config.
+#[tauri::command]
+async fn list_profiles(state: State<'_, AppState>) -> Result<ProfilesInfo, String> {
+    let s = state.settings.lock().await.clone();
+    let rc = host::load_config(Path::new(&s.config_path))?;
+    Ok(ProfilesInfo {
+        profiles: rc.profiles.keys().cloned().collect(),
+        default_profile: rc.default_profile.clone(),
+    })
+}
+
+/// Native folder picker. Resolves to None if the user cancels.
+#[tauri::command]
+async fn pick_folder(app: AppHandle) -> Result<Option<String>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Open Claude Code in…")
+        .pick_folder(move |picked| {
+            let _ = tx.send(picked.and_then(|p| p.into_path().ok()));
+        });
+    Ok(rx
+        .await
+        .ok()
+        .flatten()
+        .map(|p| p.to_string_lossy().into_owned()))
+}
+
+/// Opens Claude Code in `dir`, pointed at the proxy.
+#[tauri::command]
+async fn launch_claude_code(
+    app: AppHandle,
+    dir: String,
+    model: LaunchModel,
+) -> Result<String, String> {
+    launch(&app, dir, model).await
 }
 
 pub fn specta_builder() -> tauri_specta::Builder<Wry> {
@@ -208,7 +328,10 @@ pub fn specta_builder() -> tauri_specta::Builder<Wry> {
         get_settings,
         save_settings,
         recent_requests,
-        reload_config
+        reload_config,
+        list_profiles,
+        pick_folder,
+        launch_claude_code
     ])
 }
 
@@ -217,81 +340,10 @@ pub fn export_bindings(path: &str) -> anyhow::Result<()> {
     specta_builder()
         .export(
             specta_typescript::Typescript::default()
-                .header("// Generated by tauri-specta: do not edit. Run `cargo test -p router-app export_bindings`.\n"),
+                .header("// Generated by tauri-specta: do not edit. Run `npm run bindings`.\n"),
             path,
         )
         .map_err(|e| anyhow::anyhow!("{e}"))
-}
-
-fn build_tray(app: &AppHandle) -> tauri::Result<()> {
-    let status = MenuItem::with_id(app, "status", "Proxy stopped", false, None::<&str>)?;
-    let toggle = MenuItem::with_id(app, "toggle", "Start proxy", true, None::<&str>)?;
-    let open = MenuItem::with_id(app, "open", "Open llm-router", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit llm-router", true, None::<&str>)?;
-    let menu = Menu::with_items(
-        app,
-        &[
-            &status,
-            &PredefinedMenuItem::separator(app)?,
-            &toggle,
-            &open,
-            &PredefinedMenuItem::separator(app)?,
-            &quit,
-        ],
-    )?;
-    let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?;
-    TrayIconBuilder::with_id("main")
-        .icon_templated(icon)
-        .tooltip("llm-router")
-        .menu(&menu)
-        .show_menu_on_left_click(true)
-        .on_menu_event(|app, event| {
-            let app = app.clone();
-            match event.id().as_ref() {
-                "toggle" => {
-                    tauri::async_runtime::spawn(async move {
-                        let state = app.state::<AppState>();
-                        let s = state.settings.lock().await.clone();
-                        let st = if state.host.is_running().await {
-                            state
-                                .host
-                                .stop(&s)
-                                .await
-                                .unwrap_or_else(|message| ProxyStatus {
-                                    state: ProxyState::Error,
-                                    mode: None,
-                                    listen: s.listen.clone(),
-                                    message: Some(message),
-                                })
-                        } else {
-                            start_and_forward(&app, &s).await
-                        };
-                        publish(&app, &st);
-                    });
-                }
-                "open" => show_main_window(&app),
-                "quit" => {
-                    tauri::async_runtime::spawn(async move {
-                        let state = app.state::<AppState>();
-                        let s = state.settings.lock().await.clone();
-                        let _ = state.host.stop(&s).await;
-                        app.exit(0);
-                    });
-                }
-                _ => {}
-            }
-        })
-        .build(app)?;
-    app.manage(TrayItems { status, toggle });
-    Ok(())
-}
-
-fn show_main_window(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.show();
-        let _ = w.unminimize();
-        let _ = w.set_focus();
-    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -305,18 +357,20 @@ pub fn run() {
 
     let builder = specta_builder();
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
             builder.mount_events(app)?;
             let settings_path = app.path().app_config_dir()?.join("settings.json");
             let settings = AppSettings::load(&settings_path);
             let autostart = settings.autostart_proxy;
+            let recent = settings.recent_dirs.clone();
             app.manage(AppState {
                 host: ProxyHost::default(),
                 settings: Mutex::new(settings),
                 settings_path,
             });
-            build_tray(app.handle())?;
+            tray::create(app.handle(), &recent)?;
             watch_config(app.handle().clone());
             if autostart {
                 let handle = app.handle().clone();

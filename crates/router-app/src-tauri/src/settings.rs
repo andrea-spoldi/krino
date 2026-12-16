@@ -34,6 +34,19 @@ pub enum TerminalKind {
     Iterm2,
 }
 
+/// Which model a launched Claude Code session asks for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LaunchModel {
+    /// `router/<default_profile>` from the router config (active mode).
+    DefaultProfile,
+    /// A specific router profile (active mode).
+    Profile { name: String },
+    /// No `--model`: Claude Code uses its own model, the router applies the
+    /// default profile to it.
+    ClientModel,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 #[serde(default)]
 pub struct AppSettings {
@@ -47,6 +60,10 @@ pub struct AppSettings {
     /// Start the proxy when the app starts.
     pub autostart_proxy: bool,
     pub terminal: TerminalKind,
+    /// Folders Claude Code was launched in, most recent first.
+    pub recent_dirs: Vec<String>,
+    /// Model choice used by the launcher (and the tray menu).
+    pub launch_model: LaunchModel,
 }
 
 pub fn llm_router_home() -> PathBuf {
@@ -68,6 +85,8 @@ impl Default for AppSettings {
             log_prompts: false,
             autostart_proxy: true,
             terminal: TerminalKind::Ghostty,
+            recent_dirs: Vec::new(),
+            launch_model: LaunchModel::DefaultProfile,
         }
     }
 }

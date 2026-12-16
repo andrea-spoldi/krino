@@ -279,6 +279,22 @@ secondi senza riavviare il proxy. Le conversazioni in corso restano sul loro
 modello, e una configurazione non valida viene segnalata lasciando attiva
 quella precedente. C'è anche il pulsante "Reload config".
 
+**Launcher.** Dalla schermata Status o dal menu della barra ("Launch Claude
+Code", con le ultime cartelle usate) l'app apre Claude Code nella cartella
+scelta, nel terminale impostato (Ghostty, Terminal o iTerm2), con
+`ANTHROPIC_BASE_URL` impostato solo per quella sessione. In modalità attiva puoi
+scegliere un profilo: Claude Code viene avviato con `--model router/<profilo>`.
+
+- Ghostty: serve la versione 1.3 o successiva (AppleScript). Al primo avvio
+  macOS chiede il permesso di Automazione per controllare Ghostty. Se Ghostty è
+  più vecchio o il permesso viene negato, l'app ripiega su
+  `open -na Ghostty --args -e …`.
+- Prima di aprire il terminale, l'app controlla i `settings.json` di Claude
+  Code (utente, progetto, locale e managed): se uno imposta un altro
+  `ANTHROPIC_BASE_URL` nel blocco `env`, quel valore avrebbe la precedenza e la
+  sessione salterebbe il proxy, quindi l'app lo segnala invece di aprire.
+- Il launcher funziona solo su macOS per ora.
+
 Dopo aver cambiato un comando o un tipo esposto al frontend, rigenera i tipi
 TypeScript con `npm run bindings`.
 
@@ -288,7 +304,7 @@ Stato:
 |---|---|---|
 | 0 | Barra dei menu, proxy in-process con start/stop, rilevamento porta occupata, impostazioni | ✅ |
 | 1 | Eventi live dal core, configurazione ricaricabile, schermata Stato | ✅ |
-| 2 | Launcher di Claude Code in Ghostty (o altro terminale) con profilo | |
+| 2 | Launcher di Claude Code in Ghostty (o altro terminale) con profilo | ✅ |
 | 3 | Dashboard dei costi | |
 | 4 | Editor YAML delle regole con validazione e anteprima `replay` | |
 | 5 | Editor a form, sullo stesso documento YAML | |
@@ -391,5 +407,5 @@ Note sul calcolo:
 
 ## Prossimo step
 
-Slice 2 dell'app desktop: launcher di Claude Code in Ghostty (o nel terminale
-scelto), con profilo selezionabile.
+Slice 3 dell'app desktop: dashboard dei costi su un intervallo di tempo, per
+modello e per regola.
