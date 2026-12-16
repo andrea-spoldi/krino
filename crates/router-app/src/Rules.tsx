@@ -6,6 +6,7 @@ import {
   type CostRange,
 } from "./bindings";
 import YamlEditor, { type EditorHandle } from "./YamlEditor";
+import RuleForm from "./RuleForm";
 import { shortModel, time, usd } from "./format";
 
 const RANGES: { value: CostRange; label: string }[] = [
@@ -32,6 +33,28 @@ export default function Rules(props: Props) {
   const [range, setRange] = createSignal<CostRange>("week");
   const [saving, setSaving] = createSignal(false);
   const [changedOnDisk, setChangedOnDisk] = createSignal(false);
+  const [view, setView] = createSignal<"form" | "yaml">(
+    (() => {
+      try {
+        return localStorage.getItem("rules-view") === "yaml" ? "yaml" : "form";
+      } catch {
+        return "form";
+      }
+    })(),
+  );
+  const chooseView = (v: "form" | "yaml") => {
+    setView(v);
+    try {
+      localStorage.setItem("rules-view", v);
+    } catch {
+      /* storage unavailable */
+    }
+  };
+  /** A change made by the form: the YAML editor follows it. */
+  const fromForm = (t: string) => {
+    setText(t);
+    editor?.setText(t);
+  };
   let editor: EditorHandle | undefined;
 
   const dirty = () => original() !== null && text() !== original();
@@ -139,6 +162,14 @@ export default function Rules(props: Props) {
             </Show>
           </div>
           <div class="actions inline">
+            <div class="segmented" role="radiogroup" aria-label="Editor">
+              <button role="radio" aria-checked={view() === "form"} class={view() === "form" ? "active" : ""} onClick={() => chooseView("form")}>
+                Form
+              </button>
+              <button role="radio" aria-checked={view() === "yaml"} class={view() === "yaml" ? "active" : ""} onClick={() => chooseView("yaml")}>
+                YAML
+              </button>
+            </div>
             <button class="secondary small" disabled={!dirty() || saving()} onClick={revert}>
               Revert
             </button>
@@ -157,7 +188,13 @@ export default function Rules(props: Props) {
           </p>
         </Show>
         <Show when={original() !== null} fallback={<p class="muted">Loading…</p>}>
-          <YamlEditor initial={original()!} onChange={setText} ref={(h) => (editor = h)} />
+          {/* The YAML editor stays mounted (undo history) and follows form edits. */}
+          <div style={{ display: view() === "yaml" ? "block" : "none" }}>
+            <YamlEditor initial={original()!} onChange={setText} ref={(h) => (editor = h)} />
+          </div>
+          <Show when={view() === "form"}>
+            <RuleForm text={text()} onChange={fromForm} onError={(m) => props.onNotice(false, m)} />
+          </Show>
         </Show>
         <div class="check-line">
           <Show when={check()}>

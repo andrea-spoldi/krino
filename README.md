@@ -289,7 +289,20 @@ scelte del router, senza la penalità della ricostruzione del cache (per quella
 c'è `llm-router replay`). Le richieste di modelli senza prezzo vengono
 elencate e non entrano nei costi.
 
-**Regole.** La pagina Rules apre `router.yaml` in un editor YAML (CodeMirror)
+**Regole.** La pagina Rules ha due viste sullo stesso file, Form e YAML, e si
+passa dall'una all'altra in qualunque momento.
+
+La vista **Form** copre profili, regole e tier: profilo di default e memoria
+delle sessioni; per ogni profilo politica sul modello del client, sticky,
+escalation, tier di default e regole (nome, tier, condizioni, ordine con le
+frecce, aggiunta e rimozione); per i tier modello ed effort. Rinominare un tier
+aggiorna tutte le regole e i profili che lo usano; rinominare il profilo di
+default aggiorna `default_profile`. Il form modifica il documento YAML, non lo
+riscrive: cambiano solo le righe toccate, e commenti, allineamenti e ordine
+delle chiavi restano come li hai scritti. Modelli e prezzi per ora si
+modificano nella vista YAML.
+
+La vista **YAML** apre `router.yaml` in un editor (CodeMirror)
 con numeri di riga ed evidenziazione:
 
 - la configurazione viene validata mentre scrivi, con lo stesso codice Rust che
@@ -337,7 +350,7 @@ Stato:
 | 2 | Launcher di Claude Code in Ghostty (o altro terminale) con profilo | ✅ |
 | 3 | Dashboard dei costi | ✅ |
 | 4 | Editor YAML delle regole con validazione e anteprima `replay` | ✅ |
-| 5 | Editor a form, sullo stesso documento YAML | |
+| 5 | Editor a form, sullo stesso documento YAML | ✅ |
 | 6 | Modelli e prezzi, impostazioni avanzate | |
 | 7 | Avvio al login, avviso all'uscita, pacchetto firmato | |
 
@@ -437,5 +450,5 @@ Note sul calcolo:
 
 ## Prossimo step
 
-Slice 5 dell'app desktop: editor a form delle regole, sullo stesso documento
-YAML (i commenti restano).
+Slice 6 dell'app desktop: schermata modelli e prezzi (capacità, fallback,
+prezzi con fascia long context) e impostazioni avanzate.

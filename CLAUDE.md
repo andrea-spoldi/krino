@@ -8,7 +8,7 @@ MVP scope: Anthropic only, routing among Claude models (Haiku / Sonnet / Opus).
 - Step 2 ✅ shadow routing: YAML rules engine, decisions logged but NOT applied
 - Step 3 ✅ active routing: model rewrite + request adaptation (`adapt.rs`), retry original on 400, `fallback_to` on 429/5xx/529, `router/*` in `/v1/models`, sessions restored from the DB after restart. Needs real-world validation with Claude Code.
 - `replay` ✅ re-runs a config over the log (time-simulated sticky sessions); text rules need `--log-prompts` data
-- Desktop app (`crates/router-app`, Tauri 2 + SolidJS + tauri-specta): Slice 0 ✅ (menu bar, in-process proxy, external-instance detection, settings), Slice 1 ✅ (live request events with cost estimates, config hot reload on file change, Status screen), Slice 2 ✅ (Claude Code launcher: Ghostty via AppleScript with `open -e` fallback, Terminal, iTerm2; recent folders in the tray menu; settings.json override check), Slice 3 ✅ (Costs page: totals, cost over time vs requested models, by model/rule/route, built on `router_core::dashboard`). Slice 4 ✅ (Rules page: CodeMirror YAML editor, live validation with line markers via `RouterConfig::check`, warnings, replay preview edited vs on-disk vs actual, save with `.bak` + hot reload). Next: Slice 5 (form editor on the same YAML document, comments preserved). Plan in README.
+- Desktop app (`crates/router-app`, Tauri 2 + SolidJS + tauri-specta): Slice 0 ✅ (menu bar, in-process proxy, external-instance detection, settings), Slice 1 ✅ (live request events with cost estimates, config hot reload on file change, Status screen), Slice 2 ✅ (Claude Code launcher: Ghostty via AppleScript with `open -e` fallback, Terminal, iTerm2; recent folders in the tray menu; settings.json override check), Slice 3 ✅ (Costs page: totals, cost over time vs requested models, by model/rule/route, built on `router_core::dashboard`). Slice 4 ✅ (Rules page: CodeMirror YAML editor, live validation with line markers via `RouterConfig::check`, warnings, replay preview edited vs on-disk vs actual, save with `.bak` + hot reload). Slice 5 ✅ (Form view of profiles/rules/tiers editing the YAML Document via `src/configDoc.ts`: only changed lines are rewritten, comments and alignment kept; tier/profile renames follow references). Next: Slice 6 (models & prices screen, advanced settings). Plan in README.
 
 ## Stack
 Rust 2021, Cargo workspace. axum 0.8 + reqwest 0.12 (rustls), tokio, rusqlite (bundled), serde_yaml, regex, clap.
@@ -26,7 +26,7 @@ Rust 2021, Cargo workspace. axum 0.8 + reqwest 0.12 (rustls), tokio, rusqlite (b
 - Run: `cargo run -p router-cli -- serve --mode shadow|active --config router.yaml --db ~/.llm-router/log.db`
 - Try a rule: `cargo run -p router-cli -- explain --config router.example.yaml body.json`
 - Report: `cargo run -p router-cli -- report --db ~/.llm-router/log.db --config router.yaml`
-- App: `cd crates/router-app && npm install && npm run tauri dev`; app tests `cargo test -p router-app`; frontend check `npm run build`
+- App: `cd crates/router-app && npm install && npm run tauri dev`; app tests `cargo test -p router-app`; frontend check `npm run build`; frontend unit tests `npm test` (vitest, node env, `src/**/*.test.ts`)
 - After changing a Tauri command or a type it exposes: `npm run bindings` (regenerates `src/bindings.ts`), never edit that file by hand
 - Reload the config of a running `serve`: `kill -HUP <pid>`
 - Replay a config over the log: `cargo run -p router-cli -- replay --db ~/.llm-router/log.db --config router.yaml`
@@ -46,6 +46,7 @@ Rust 2021, Cargo workspace. axum 0.8 + reqwest 0.12 (rustls), tokio, rusqlite (b
 - Types sent to the frontend (`events::RequestEvent`, app structs) avoid `i64`/`u64` (specta rejects BigInt): use `u32`/`f64`. `router-core` derives `specta::Type` only behind its `specta` feature.
 - The launcher never writes Claude Code's settings: `ANTHROPIC_BASE_URL` is set only for the launched session. Keep launch-plan building pure and unit-tested; only `launcher::run` executes processes (macOS only).
 - Charts follow the dataviz skill: one $ axis, series colors are the validated categorical slots in `styles.css` (`--series-1/2`, light and dark), legend + direct labels, hover tooltip, a table view. Re-run the palette validator if you change them.
+- Form edits on router.yaml go through `configDoc.edit` (yaml Document + line splice). Never rebuild the file from a JS object: it would drop the user's comments and formatting.
 - Config validation for editors goes through `RouterConfig::check` (same rules as the proxy, plus a line when it can be located); never validate config in TypeScript.
 - Saving the config: atomic write + `.bak`, then `mark_config_seen` so the file watcher does not reload it twice.
 - Tauri commands only need `#[tauri::command]` (tauri-specta rc.30 reads Tauri's metadata); keep `specta`/`tauri-specta`/`specta-typescript` pinned with `=`.

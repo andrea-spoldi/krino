@@ -8,7 +8,8 @@
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
     "tauri": "tauri",
-    "bindings": "cd src-tauri && cargo test -p router-app export_bindings"
+    "bindings": "cd src-tauri && cargo test -p router-app export_bindings",
+    "test": "vitest run"
   },
   "dependencies": {
     "@codemirror/lang-yaml": "^6.1.4",
@@ -18,12 +19,14 @@
     "@codemirror/view": "^6.44.3",
     "@tauri-apps/api": "^2.13.0",
     "codemirror": "^6.0.2",
-    "solid-js": "^1.9.21"
+    "solid-js": "^1.9.21",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.13.1",
     "typescript": "~5.9.3",
     "vite": "^7.3.8",
-    "vite-plugin-solid": "^2.11.17"
+    "vite-plugin-solid": "^2.11.17",
+    "vitest": "^3.2.7"
   }
 }
