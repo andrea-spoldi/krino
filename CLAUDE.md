@@ -62,7 +62,7 @@ Rust 2021, Cargo workspace. axum 0.8 + reqwest 0.12 (rustls), tokio, rusqlite (b
 
 ## Conventions
 - Naming: product "KrinoLM", CLI `krino`, technical ids `krinolm`. Keep `router/<profile>`, `router.yaml` and `/_router/health` as they are.
-- Code, comments and log messages in English; README in Italian.
+- Code, comments, log messages and README in English.
 - Every new rule condition or routing behaviour gets a unit test in `routing.rs`; every proxy behaviour gets an e2e test.
 - Log one info line per request (`log_line` in `proxy.rs`); details at debug level.
 

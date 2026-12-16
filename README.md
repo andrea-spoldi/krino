@@ -2,26 +2,26 @@
 
 *The right model for every task.*
 
-Router locale tra IDE/agent e LLM che sceglie il modello in base al task.
-MVP: solo Anthropic, routing tra i modelli Claude.
+A local router between your IDE/agents and the LLM that picks the model based on the task.
+MVP: Anthropic only, routing among Claude models.
 
-**Stato: Step 3, routing attivo.** Tre modalità:
+**Status: Step 3, active routing.** Three modes:
 
-- `observe` (Step 1): inoltra ogni richiesta senza modificarla e registra in
-  SQLite feature della richiesta e usage della risposta;
-- `shadow` (Step 2): calcola anche quale modello *avrebbe* scelto il router e
-  lo registra, senza applicarlo;
-- `active` (Step 3): applica la decisione, riscrive la richiesta per il
-  modello scelto e ripiega su un altro modello in caso di errore.
+- `observe` (Step 1): forwards every request unchanged and records request
+  features and response usage in SQLite;
+- `shadow` (Step 2): also works out which model the router *would* have chosen
+  and records it, without applying it;
+- `active` (Step 3): applies the decision, rewrites the request for the chosen
+  model and falls back to another model on errors.
 
-## Struttura
+## Layout
 
 ```
 crates/
-  krinolm-core/   libreria: proxy, feature extraction, parser usage SSE,
-                 config e motore di regole, adattamento richieste, store, report
-  krinolm-cli/    binario `krino` (serve, report, replay, check-config, explain)
-  krinolm-app/    app desktop Tauri 2 + SolidJS (frontend qui, Rust in src-tauri/)
+  krinolm-core/   library: proxy, feature extraction, SSE usage parser,
+                 config and rule engine, request adaptation, store, report
+  krinolm-cli/    `krino` binary (serve, report, replay, check-config, explain)
+  krinolm-app/    Tauri 2 + SolidJS desktop app (frontend here, Rust in src-tauri/)
 ```
 
 ## Build
@@ -31,22 +31,22 @@ cargo build --release
 cargo test
 ```
 
-## Uso
+## Usage
 
 ```bash
-# 1. avvia il proxy (solo loopback; --allow-remote per forzare)
+# 1. start the proxy (loopback only; --allow-remote to override)
 ./target/release/krino serve --db ~/.krinolm/log.db
 
-# 2. in un altro terminale, punta Claude Code al proxy
+# 2. in another terminal, point Claude Code at the proxy
 export ANTHROPIC_BASE_URL=http://127.0.0.1:8787
 claude
 
-# 3. dopo qualche giorno di uso reale
+# 3. after a few days of real use
 ./target/release/krino report --db ~/.krinolm/log.db --since-hours 168 \
     --pricing pricing.example.json
 ```
 
-Opzioni di `serve` (anche come variabili d'ambiente):
+`serve` options (also available as environment variables):
 
 | flag | env | default |
 |---|---|---|
@@ -54,418 +54,406 @@ Opzioni di `serve` (anche come variabili d'ambiente):
 | `--upstream` | `KRINOLM_UPSTREAM` | `https://api.anthropic.com` |
 | `--db` | `KRINOLM_DB` | `krinolm.db` |
 | `--log-prompts` | `KRINOLM_LOG_PROMPTS` | off |
-| `--mode` | `KRINOLM_MODE` | `observe` (oppure `shadow`, `active`) |
-| `--config` | `KRINOLM_CONFIG` | nessuno (obbligatorio con `shadow`) |
+| `--mode` | `KRINOLM_MODE` | `observe` (or `shadow`, `active`) |
+| `--config` | `KRINOLM_CONFIG` | none (required with `shadow`) |
 
-Log più dettagliati: `RUST_LOG=krinolm_core=debug`.
+More detailed logs: `RUST_LOG=krinolm_core=debug`.
 
-Ogni richiesta produce una riga di log, ad esempio:
+Each request produces one log line, for example:
 
 ```
 POST /v1/messages 200 model=claude-opus-5-5 shadow=claude-haiku-5-5 [domande-semplici] in=12 out=310 cache_rd=41000 ...
 ```
 
-`shadow==` significa che il router avrebbe scelto lo stesso modello.
+`shadow==` means the router would have chosen the same model.
 
-## Step 2: routing in ombra
+## Step 2: shadow routing
 
 ```bash
-cp router.example.yaml router.yaml          # poi adattalo, prezzi inclusi
+cp router.example.yaml router.yaml          # then adapt it, prices included
 ./target/release/krino check-config --config router.yaml
 ./target/release/krino serve --mode shadow --config router.yaml --db ~/.krinolm/log.db
 
-# dopo qualche giorno
+# a few days later
 ./target/release/krino report --db ~/.krinolm/log.db --config router.yaml
 ```
 
-Il database dello Step 1 viene migrato automaticamente (nuove colonne
-`shadow_*`); le righe già registrate restano.
+A Step 1 database is migrated automatically (new `shadow_*` columns); rows
+already recorded are kept.
 
-### Configurazione (`router.yaml`)
+### Configuration (`router.yaml`)
 
-- **`models`**: catalogo dei modelli che il router può scegliere, con `rank`
-  (1 = il più piccolo), context window, output massimo, `price` in USD per
-  milione di token e le capacità usate in modalità attiva:
-  - `thinking_modes`: valori di `thinking.type` accettati; una richiesta con un
-    valore diverso viene adattata;
-  - `forced_tool_choice`: se `false`, le richieste con `tool_choice` di tipo
-    `any`/`tool` non vengono mai mandate a quel modello;
-  - `sampling_params`: se `false`, `temperature`/`top_p`/`top_k` vengono tolti;
-  - `fallback_to`: modelli da provare, in ordine, su 429, 5xx e 529.
-- **`families`**: rank per modelli richiesti che non sono nel catalogo (versioni
-  precedenti, id con data), per prefisso.
-- **`tiers`**: un tier è un modello più un eventuale `effort` (`low`,
-  `medium`, `high`, `xhigh`, `max`, inviato come `output_config.effort`). Senza
-  `effort` resta quello del client o il default del modello. Il vecchio
-  `thinking_budget` non è più accettato: i modelli 5.x rifiutano
-  `budget_tokens`.
-- **`profiles`**: ciascuno ha regole, tier di default e:
-  - `client_model_policy`: `honor` (tiene il modello del client),
-    `override` (decidono le regole), `downgrade_only` (decidono le regole, ma
-    mai sopra il modello chiesto dal client). Default: `downgrade_only`.
-  - `sticky`: un solo modello per conversazione, per non perdere il prompt cache.
-  - `allow_escalation`: con sticky attivo, una regola esplicita su un turno
-    successivo può spostare la sessione verso l'alto, mai verso il basso. Il
-    tier di default non fa mai salire una sessione.
-- **`default_profile`**: profilo usato quando il client chiede un modello
-  concreto. Per scegliere un profilo esplicitamente, il client chiede il
-  modello `router/<profilo>` (solo in modalità attiva: in modalità ombra
-  queste richieste vengono rifiutate con un 400, perché Anthropic non conosce
-  quei nomi).
+- **`models`**: the catalog of models the router can choose from, with `rank`
+  (1 = the smallest), context window, maximum output, `price` in USD per
+  million tokens, and the capabilities used in active mode:
+  - `thinking_modes`: accepted `thinking.type` values; a request with a
+    different value is adapted;
+  - `forced_tool_choice`: if `false`, requests whose `tool_choice` is `any`/`tool`
+    are never sent to that model;
+  - `sampling_params`: if `false`, `temperature`/`top_p`/`top_k` are removed;
+  - `fallback_to`: models to try, in order, on 429, 5xx and 529.
+- **`families`**: rank for requested models that are not in the catalog (older
+  versions, dated ids), by prefix.
+- **`tiers`**: a tier is a model plus an optional `effort` (`low`, `medium`,
+  `high`, `xhigh`, `max`, sent as `output_config.effort`). Without `effort`, the
+  client's value or the model default is kept. The old `thinking_budget` is no
+  longer accepted: 5.x models reject `budget_tokens`.
+- **`profiles`**: each has rules, a default tier and:
+  - `client_model_policy`: `honor` (keep the client's model), `override` (the
+    rules decide), `downgrade_only` (the rules decide, but never above the model
+    the client asked for). Default: `downgrade_only`.
+  - `sticky`: one model per conversation, so the prompt cache is not lost.
+  - `allow_escalation`: with sticky on, an explicit rule on a later turn can move
+    the session up, never down. The default tier never moves a session up.
+- **`default_profile`**: the profile used when the client asks for a concrete
+  model. To pick a profile explicitly, the client asks for the model
+  `router/<profile>` (active mode only: in shadow mode these requests are
+  rejected with a 400, because Anthropic does not know those names).
 
-Condizioni disponibili in `when` (tutte quelle presenti devono valere):
+Conditions available in `when` (all those present must hold):
 `context_tokens`, `max_tokens`, `message_count`, `user_turns`, `tool_count`
-(range con `min`/`max`), `tools`, `thinking`, `images`, `in_tool_loop`
-(booleani), `requested_model`, `last_user_message`, `system_prompt` (regex,
-senza distinzione tra maiuscole e minuscole). Un campo sconosciuto è un errore,
-così un refuso non disattiva una regola in silenzio.
+(ranges with `min`/`max`), `tools`, `thinking`, `images`, `in_tool_loop`
+(booleans), `requested_model`, `last_user_message`, `system_prompt` (regexes,
+case-insensitive). An unknown field is an error, so a typo does not silently
+disable a rule.
 
-`last_user_message` è l'ultimo testo scritto dall'utente: vengono ignorati i
-risultati dei tool (in un ciclo agentico l'ultimo messaggio è quasi sempre un
-tool result) e i blocchi `<system-reminder>` che Claude Code inserisce nei
-messaggi.
+`last_user_message` is the last text typed by the user: tool results are
+ignored (in an agentic loop the last message is almost always a tool result),
+and so are the `<system-reminder>` blocks Claude Code inserts into messages.
 
-Ordine di valutazione: profilo → policy sul modello del client → regole (vince
-la prima) → vincoli (context window, tool forzati) → tetto di
-`downgrade_only` → sessione.
+Evaluation order: profile → client model policy → rules (first match wins) →
+constraints (context window, forced tools) → `downgrade_only` cap → session.
 
-Il router sceglie il modello **solo all'inizio di una conversazione**. I turni
-successivi restano sullo stesso modello (salvo escalation). Una conversazione
-già in corso che il router non conosce, per esempio iniziata prima di
-attivarlo, resta sul modello chiesto dal client (regola
-`conversation_in_progress`). In modalità attiva, dopo un riavvio il router
-recupera dal database il modello di ogni conversazione recente.
+The router chooses the model **only at the start of a conversation**. Later
+turns stay on the same model (unless escalated). A conversation already in
+progress that the router does not know, for example one started before the
+router was turned on, stays on the model the client asked for (rule
+`conversation_in_progress`). In active mode, after a restart the router
+recovers the model of each recent conversation from the database.
 
-### Provare le regole
+### Trying out rules
 
 ```bash
-./target/release/krino explain --config router.yaml richiesta.json
+./target/release/krino explain --config router.yaml request.json
 ```
 
-Stampa la decisione, il motivo e le feature estratte per un body
-`/v1/messages` salvato in un file.
+Prints the decision, the reason and the extracted features for a
+`/v1/messages` body saved in a file.
 
-### Rigiocare una configurazione sui log (`replay`)
+### Replaying a configuration on the logs (`replay`)
 
 ```bash
 ./target/release/krino replay --db ~/.krinolm/log.db --config router.yaml \
     --pricing pricing.example.json --since-hours 168
 ```
 
-Riapplica una configurazione, anche modificata, a tutte le richieste
-`/v1/messages` registrate, in ordine di tempo e con un motore nuovo: le
-sessioni sticky e il loro TTL si comportano come se il router fosse stato
-attivo con quella configurazione. Il report mostra:
+Re-applies a configuration, edited or not, to every recorded `/v1/messages`
+request, in time order and with a fresh engine: sticky sessions and their TTL
+behave as if the router had been active with that configuration. The report
+shows:
 
-- quante richieste sarebbero andate su un modello diverso da quello che le ha
-  servite davvero, e quante decisioni cambiano rispetto a quelle registrate al
-  momento (in ombra o attive);
-- il costo stimato con la nuova configurazione, calcolato come per la modalità
-  ombra (cambi di modello dentro una sessione inclusi);
-- la ripartizione per regola e alcuni esempi di decisioni cambiate
-  (`--examples N`, `--json` per l'output completo).
+- how many requests would have gone to a different model from the one that
+  actually served them, and how many decisions change compared with those
+  recorded at the time (shadow or active);
+- the estimated cost with the new configuration, computed as in shadow mode
+  (model switches within a session included);
+- the breakdown by rule and some examples of changed decisions
+  (`--examples N`, `--json` for the full output).
 
-**Limite importante:** il database non salva il system prompt, e salva
-l'ultimo messaggio dell'utente solo se il proxy gira con `--log-prompts`. Senza
-quel testo le regole `last_user_message` non possono scattare, e il replay
-ricade sulle altre regole o sul tier di default. Il report dice quante
-richieste sono interessate. Se vuoi usare `replay` per tarare le regole a
-parole chiave, fai girare il proxy con `--log-prompts`, tenendo presente che i
-prompt finiscono nel database locale.
+**Important limitation:** the database does not store the system prompt, and
+stores the user's last message only if the proxy runs with `--log-prompts`.
+Without that text, `last_user_message` rules cannot match, and the replay falls
+back on the other rules or the default tier. The report says how many requests
+are affected. If you want to use `replay` to tune keyword rules, run the proxy
+with `--log-prompts`, bearing in mind that prompts end up in the local
+database.
 
-### Come viene stimato il costo "ombra"
+### How the "shadow" cost is estimated
 
-Nel report, la sezione `shadow routing` confronta il costo reale con quello che
-si avrebbe avuto seguendo il router:
+In the report, the `shadow routing` section compares the real cost with what
+following the router would have cost:
 
-- usa i token reali della risposta, prezzati con le tariffe del modello ombra
-  (si assume una lunghezza di output simile);
-- quando il modello ombra **cambia all'interno di una sessione**, le letture
-  dal cache di quella richiesta vengono contate come scritture, perché il nuovo
-  modello dovrebbe ricostruire il cache;
-- il confronto include solo le richieste per cui sono noti i prezzi di
-  entrambi i modelli.
+- it uses the response's real tokens, priced at the shadow model's rates
+  (assuming a similar output length);
+- when the shadow model **changes within a session**, that request's cache
+  reads are counted as writes, because the new model would have to rebuild the
+  cache;
+- the comparison only includes requests for which the prices of both models are
+  known.
 
-È una stima, non una misura: il costo vero di un modello diverso dipende anche
-da quanto produce e da quante iterazioni servono.
+It is an estimate, not a measurement: the real cost of a different model also
+depends on how much it produces and how many iterations it needs.
 
-## Step 3: routing attivo
+## Step 3: active routing
 
 ```bash
 ./target/release/krino check-config --config router.yaml
 ./target/release/krino serve --mode active --config router.yaml --db ~/.krinolm/log.db
 ```
 
-Claude Code continua a chiedere i suoi modelli e il router decide in base al
-`default_profile`. In alternativa scegli un profilo dal selettore `/model`: in
-modalità attiva i profili compaiono in `/v1/models` come `router/<profilo>`.
+Claude Code keeps asking for its own models and the router decides based on
+`default_profile`. Alternatively, pick a profile from the `/model` selector: in
+active mode the profiles appear in `/v1/models` as `router/<profile>`.
 
-Per tornare indietro basta riavviare con `--mode shadow` o `--mode observe`,
-oppure togliere `ANTHROPIC_BASE_URL`.
+To go back, restart with `--mode shadow` or `--mode observe`, or unset
+`ANTHROPIC_BASE_URL`.
 
-Per applicare modifiche a `router.yaml` senza riavviare, manda `SIGHUP` al
-processo (`kill -HUP <pid>`): le conversazioni in corso restano sul loro
-modello, e una configurazione non valida viene segnalata nel log lasciando
-attiva quella precedente.
+To apply changes to `router.yaml` without restarting, send `SIGHUP` to the
+process (`kill -HUP <pid>`): conversations in progress stay on their model,
+and an invalid configuration is reported in the log while the previous one
+stays active.
 
-### Cosa viene modificato nella richiesta
+### What changes in the request
 
-Solo quando il modello scelto è diverso da quello chiesto, o il tier imposta un
-effort. Altrimenti i byte passano invariati. Le modifiche:
+Only when the chosen model differs from the one requested, or the tier sets an
+effort. Otherwise the bytes pass through unchanged. The changes:
 
 - `model`;
-- `max_tokens` ridotto all'output massimo del modello, se lo supera;
-- `thinking`: un tipo che il modello rifiuta viene convertito (`disabled` ↔
-  `between_tools` se disponibile, altrimenti tolto: vale il default del
-  modello, cioè il thinking adattivo);
-- `temperature`, `top_p`, `top_k` tolti se il modello non li accetta;
-- `output_config.effort` impostato dal tier; abbassato a `high` se il thinking
-  è `disabled`/`between_tools`, che non funzionano a `xhigh`/`max`.
+- `max_tokens` lowered to the model's maximum output, if it exceeds it;
+- `thinking`: a type the model rejects is converted (`disabled` ↔
+  `between_tools` if available, otherwise removed: the model default applies,
+  i.e. adaptive thinking);
+- `temperature`, `top_p`, `top_k` removed if the model does not accept them;
+- `output_config.effort` set by the tier; lowered to `high` if thinking is
+  `disabled`/`between_tools`, which do not work at `xhigh`/`max`.
 
-Tutti gli altri campi, anche quelli sconosciuti, restano invariati e nello
-stesso ordine. Ogni modifica è registrata nella colonna `adaptations`.
+All other fields, unknown ones included, stay unchanged and in the same order.
+Every change is recorded in the `adaptations` column.
 
-### Rete di sicurezza
+### Safety net
 
-- **400 su una richiesta riscritta:** il router la rimanda così come l'ha
-  inviata il client. Copre i casi che il catalogo non prevede, per esempio un
-  header beta non supportato dal modello scelto.
-- **429, 500, 502, 503, 504, 529:** il router prova i modelli in
-  `fallback_to`, in ordine.
-- Al massimo 3 tentativi per richiesta, e solo prima che il client abbia
-  ricevuto qualcosa. Un errore che arriva dentro uno stream già iniziato
-  (per esempio `overloaded_error` a metà risposta) non può essere ritentato.
-- Gli header `x-krinolm-model` e `x-krinolm-request-id` nella risposta
-  dicono quale modello ha risposto e quale riga del database corrisponde.
+- **400 on a rewritten request:** the router resends it exactly as the client
+  sent it. This covers cases the catalog does not anticipate, for example a beta
+  header the chosen model does not support.
+- **429, 500, 502, 503, 504, 529:** the router tries the models in
+  `fallback_to`, in order.
+- At most 3 attempts per request, and only before the client has received
+  anything. An error that arrives inside a stream that has already started
+  (for example `overloaded_error` mid-response) cannot be retried.
+- The `x-krinolm-model` and `x-krinolm-request-id` response headers tell you
+  which model answered and which database row matches.
 
 ### Report
 
-La sezione `active routing` mostra quante richieste sono andate su un altro
-modello, retry e fallback, le modifiche fatte alle richieste e il confronto tra
-il costo reale e quello stimato se ogni richiesta fosse andata al modello
-chiesto dal client (stessi token, prezzi del modello chiesto; le richieste
-`router/*` non hanno un modello di confronto e sono escluse).
+The `active routing` section shows how many requests went to a different model,
+retries and fallbacks, the changes made to requests, and the real cost compared
+with the estimated cost if every request had gone to the model the client asked
+for (same tokens, requested model's prices; `router/*` requests have no model
+to compare against and are excluded).
 
-## App desktop (in sviluppo)
+## Desktop app (in development)
 
-Come l'app desktop di Ollama: vive nella barra dei menu, fa girare il proxy al
-suo interno e (dallo Slice 2) lancia Claude Code già collegato al proxy.
-Chiudere la finestra lascia app e proxy attivi; "Quit KrinoLM" ferma
-entrambi.
+Like Ollama's desktop app: it lives in the menu bar, runs the proxy in-process
+and (since Slice 2) launches Claude Code already connected to the proxy.
+Closing the window leaves the app and the proxy running; "Quit KrinoLM" stops
+both.
 
-Requisiti: Rust, Node.js 20+ e, su macOS, gli strumenti da riga di comando di
-Xcode.
+Requirements: Rust, Node.js 20+ and, on macOS, the Xcode command line tools.
 
 ```bash
 cd crates/krinolm-app
 npm install
-npm run tauri dev      # sviluppo, con ricarica del frontend
-npm run tauri build    # pacchetto .app / .dmg
+npm run tauri dev      # development, with frontend hot reload
+npm run tauri build    # .app / .dmg package
 ```
 
-Al primo avvio l'app crea `~/.krinolm/router.yaml` dall'esempio, se non
-esiste, e usa `~/.krinolm/log.db` come database (modificabili nelle
-impostazioni). Le impostazioni dell'app stanno in `settings.json` nella
-cartella di configurazione dell'app. Se sulla porta c'è già un `krino
-serve`, l'app lo mostra come "External" e lo usa senza avviarne un secondo.
+On first start the app creates `~/.krinolm/router.yaml` from the example if it
+does not exist, and uses `~/.krinolm/log.db` as its database (both can be
+changed in the settings). The app's settings live in `settings.json` in the
+app's config folder. If a `krino serve` is already running on the port, the
+app shows it as "External" and uses it instead of starting a second one.
 
-La schermata **Status** mostra le richieste in tempo reale: modello chiesto e
-modello servito, regola applicata, token, latenza, fallback ed errori, e il
-costo stimato confrontato con quello sul modello chiesto. In modalità ombra
-indica quale modello il router *avrebbe* scelto. I prezzi vengono da
-`router.yaml`, completati con `pricing.example.json` per i modelli fuori
-catalogo.
+The **Status** screen shows requests in real time: requested and served model,
+rule applied, tokens, latency, fallbacks and errors, and the estimated cost
+compared with the cost on the requested model. In shadow mode it shows which
+model the router *would* have chosen. Prices come from `router.yaml`, completed
+with `pricing.example.json` for models outside the catalog.
 
-Quando `router.yaml` cambia su disco, l'app lo ricarica entro un paio di
-secondi senza riavviare il proxy. Le conversazioni in corso restano sul loro
-modello, e una configurazione non valida viene segnalata lasciando attiva
-quella precedente. C'è anche il pulsante "Reload config".
+When `router.yaml` changes on disk, the app reloads it within a couple of
+seconds without restarting the proxy. Conversations in progress stay on their
+model, and an invalid configuration is reported while the previous one stays
+active. There is also a "Reload config" button.
 
-**Costi.** La pagina Costs mostra, per 24 ore, 7 giorni, 30 giorni o tutto il
-log: costo totale, risparmio rispetto ai modelli chiesti dal client, richieste
-dirottate ed errori, percentuale di cache; un grafico nel tempo (orario fino a
-due giorni, poi giornaliero) del costo reale contro quello sui modelli chiesti,
-con vista a tabella; la ripartizione per modello, per regola e per percorso
-"chiesto → servito". In modalità ombra stima anche quanto sarebbero costate le
-scelte del router, senza la penalità della ricostruzione del cache (per quella
-c'è `krino replay`). Le richieste di modelli senza prezzo vengono
-elencate e non entrano nei costi.
+**Costs.** The Costs page shows, for 24 hours, 7 days, 30 days or the whole
+log: total cost, savings compared with the models requested by the client,
+rerouted requests and errors, cache percentage; a chart over time (hourly up to
+two days, then daily) of the real cost against the cost on the requested
+models, with a table view; and the breakdown by model, by rule and by
+"requested → served" route. In shadow mode it also estimates what the router's
+choices would have cost, without the cache-rebuild penalty (for that there is
+`krino replay`). Requests for models without a price are listed and left out
+of the costs.
 
-**Regole.** La pagina Rules ha due viste sullo stesso file, Form e YAML, e si
-passa dall'una all'altra in qualunque momento.
+**Rules.** The Rules page has two views of the same file, Form and YAML, and you
+can switch between them at any time.
 
-La vista **Form** copre profili, regole e tier: profilo di default e memoria
-delle sessioni; per ogni profilo politica sul modello del client, sticky,
-escalation, tier di default e regole (nome, tier, condizioni, ordine con le
-frecce, aggiunta e rimozione); per i tier modello ed effort. Rinominare un tier
-aggiorna tutte le regole e i profili che lo usano; rinominare il profilo di
-default aggiorna `default_profile`. Il form modifica il documento YAML, non lo
-riscrive: cambiano solo le righe toccate, e commenti, allineamenti e ordine
-delle chiavi restano come li hai scritti.
+The **Form** view covers profiles, rules and tiers: default profile and session
+memory; for each profile the client model policy, sticky, escalation, default
+tier and rules (name, tier, conditions, ordering with the arrows, adding and
+removing); for tiers, model and effort. Renaming a tier updates every rule and
+profile that uses it; renaming the default profile updates `default_profile`.
+The form edits the YAML document rather than rewriting it: only the lines you
+touch change, and comments, alignment and key order stay as you wrote them.
 
-Nel Form, la sezione **Models & prices** copre il catalogo dei modelli: rank,
-context window, output massimo, cosa accetta ciascun modello (thinking e
-relative modalità, `tool_choice` forzato, parametri di campionamento), la
-catena di fallback e i prezzi, compresa la fascia per i prompt lunghi. Ogni
-modello mostra da dove arriva il suo prezzo: da `router.yaml`, dal listino
-incluso nell'app (con un pulsante per copiarlo nel file) o da nessuna parte, e
-allora i costi non vengono stimati. Rinominare un modello aggiorna i tier e le
-catene di fallback che lo usano. In fondo, le famiglie: il rank da dare ai
-modelli richiesti che non sono nel catalogo.
+In the Form, the **Models & prices** section covers the model catalog: rank,
+context window, maximum output, what each model accepts (thinking and its
+modes, forced `tool_choice`, sampling parameters), the fallback chain and the
+prices, including the long-prompt band. Each model shows where its price comes
+from: `router.yaml`, the price list bundled with the app (with a button to copy
+it into the file), or nowhere, in which case costs are not estimated. Renaming
+a model updates the tiers and fallback chains that use it. At the bottom, the
+families: the rank to give requested models that are not in the catalog.
 
-La vista **YAML** apre `router.yaml` in un editor (CodeMirror)
-con numeri di riga ed evidenziazione:
+The **YAML** view opens `router.yaml` in an editor (CodeMirror) with line
+numbers and highlighting:
 
-- la configurazione viene validata mentre scrivi, con lo stesso codice Rust che
-  usa il proxy; un errore viene segnato sulla riga che lo causa;
-- avvisi per configurazioni valide ma sospette: modelli senza prezzo, o una
-  regola senza condizioni che rende irraggiungibili quelle dopo;
-- quando il testo è valido, un'anteprima rigioca le richieste registrate (24
-  ore, 7 giorni, 30 giorni o tutto) e confronta la configurazione nell'editor
-  con quella su disco e con ciò che è successo davvero: decisioni cambiate,
-  costo stimato nei tre casi, ripartizione per regola, esempi di richieste che
-  cambierebbero;
-- "Save and apply" salva (tenendo una copia in `router.yaml.bak`) e applica la
-  configurazione senza riavviare il proxy. Se il file cambia su disco mentre
-  hai modifiche non salvate, l'app te lo segnala invece di sovrascrivere in
-  silenzio.
+- the configuration is validated as you type, with the same Rust code the proxy
+  uses; an error is marked on the line that causes it;
+- warnings for configurations that are valid but suspicious: models without a
+  price, or a rule with no conditions that makes the ones after it unreachable;
+- when the text is valid, a preview replays the recorded requests (24 hours,
+  7 days, 30 days or all) and compares the configuration in the editor with the
+  one on disk and with what actually happened: changed decisions, estimated cost
+  in the three cases, breakdown by rule, examples of requests that would
+  change;
+- "Save and apply" saves (keeping a copy in `router.yaml.bak`) and applies the
+  configuration without restarting the proxy. If the file changes on disk while
+  you have unsaved edits, the app tells you instead of silently overwriting it.
 
-Come per `replay`, le regole `last_user_message` si possono rigiocare solo
-sulle richieste registrate con "Log prompt text" attivo.
+As with `replay`, `last_user_message` rules can only be replayed on requests
+recorded with "Log prompt text" on.
 
-**Impostazioni avanzate.** In Settings, sotto "Advanced": quanti tentativi fare
-per richiesta in modalità active (primo tentativo, fallback e ritentativo con il
-modello originale; 1 li disattiva) e la dimensione massima di una richiesta, in
-MiB (64 di default). Salvando, il proxy, se è attivo, riparte con i nuovi
-valori.
+**Advanced settings.** In Settings, under "Advanced": how many attempts to make
+per request in active mode (first attempt, fallbacks and the retry with the
+original model; 1 turns them off) and the maximum request size, in MiB (64 by
+default). When you save, the proxy, if running, restarts with the new values.
 
-**Launcher.** Dalla schermata Status o dal menu della barra ("Launch Claude
-Code", con le ultime cartelle usate) l'app apre Claude Code nella cartella
-scelta, nel terminale impostato (Ghostty, Terminal o iTerm2), con
-`ANTHROPIC_BASE_URL` impostato solo per quella sessione. In modalità attiva puoi
-scegliere un profilo: Claude Code viene avviato con `--model router/<profilo>`.
+**Launcher.** From the Status screen or the menu bar ("Launch Claude Code",
+with the most recently used folders) the app opens Claude Code in the chosen
+folder, in the configured terminal (Ghostty, Terminal or iTerm2), with
+`ANTHROPIC_BASE_URL` set for that session only. In active mode you can pick a
+profile: Claude Code is started with `--model router/<profile>`.
 
-- Ghostty: serve la versione 1.3 o successiva (AppleScript). Al primo avvio
-  macOS chiede il permesso di Automazione per controllare Ghostty. Se Ghostty è
-  più vecchio o il permesso viene negato, l'app ripiega su
+- Ghostty: version 1.3 or later is required (AppleScript). On first launch
+  macOS asks for Automation permission to control Ghostty. If Ghostty is older
+  or the permission is denied, the app falls back to
   `open -na Ghostty --args -e …`.
-- Prima di aprire il terminale, l'app controlla i `settings.json` di Claude
-  Code (utente, progetto, locale e managed): se uno imposta un altro
-  `ANTHROPIC_BASE_URL` nel blocco `env`, quel valore avrebbe la precedenza e la
-  sessione salterebbe il proxy, quindi l'app lo segnala invece di aprire.
-- Il launcher funziona solo su macOS per ora.
+- Before opening the terminal, the app checks Claude Code's `settings.json`
+  files (user, project, local and managed): if one sets a different
+  `ANTHROPIC_BASE_URL` in its `env` block, that value would take precedence and
+  the session would bypass the proxy, so the app reports it instead of opening.
+- The launcher only works on macOS for now.
 
-Dopo aver cambiato un comando o un tipo esposto al frontend, rigenera i tipi
-TypeScript con `npm run bindings`.
+After changing a command or a type exposed to the frontend, regenerate the
+TypeScript types with `npm run bindings`.
 
-Stato:
+Status:
 
-| Slice | Contenuto | Stato |
+| Slice | Contents | Status |
 |---|---|---|
-| 0 | Barra dei menu, proxy in-process con start/stop, rilevamento porta occupata, impostazioni | ✅ |
-| 1 | Eventi live dal core, configurazione ricaricabile, schermata Stato | ✅ |
-| 2 | Launcher di Claude Code in Ghostty (o altro terminale) con profilo | ✅ |
-| 3 | Dashboard dei costi | ✅ |
-| 4 | Editor YAML delle regole con validazione e anteprima `replay` | ✅ |
-| 5 | Editor a form, sullo stesso documento YAML | ✅ |
-| 6 | Modelli e prezzi, impostazioni avanzate | ✅ |
-| 7 | Avvio al login, avviso all'uscita, pacchetto firmato | |
+| 0 | Menu bar, in-process proxy with start/stop, busy-port detection, settings | ✅ |
+| 1 | Live events from the core, reloadable configuration, Status screen | ✅ |
+| 2 | Claude Code launcher in Ghostty (or another terminal) with profile | ✅ |
+| 3 | Costs dashboard | ✅ |
+| 4 | YAML rule editor with validation and `replay` preview | ✅ |
+| 5 | Form editor, on the same YAML document | ✅ |
+| 6 | Models and prices, advanced settings | ✅ |
+| 7 | Start at login, quit warning, signed package | |
 
-L'app desktop di Claude non usa `ANTHROPIC_BASE_URL`: legge il gateway dalla
-sua configurazione di inferenza di terze parti (Developer Mode). Non si può
-quindi "lanciare con il proxy" come Claude Code; una configurazione guidata
-arriverà più avanti.
+The Claude desktop app does not use `ANTHROPIC_BASE_URL`: it reads the gateway
+from its third-party inference configuration (Developer Mode). So it cannot be
+"launched with the proxy" like Claude Code; a guided setup will come later.
 
-## Cosa fa (e cosa non fa)
+## What it does (and doesn't do)
 
-- **Pass-through byte per byte.** Il body arriva ad Anthropic identico a come
-  lo manda il client: nessuna ri-serializzazione, quindi campi nuovi o
-  sconosciuti e feature beta non vengono persi. Gli header vengono inoltrati
-  tutti, tranne quelli hop-by-hop e `accept-encoding` (lo togliamo per
-  ricevere lo stream non compresso e poterlo leggere).
-- **Tee dello stream.** La risposta SSE passa al client chunk per chunk; una
-  copia alimenta il parser che estrae `usage` (input, output, cache write/read),
-  modello effettivo, stop reason ed errori.
-- **Tutti gli endpoint vengono inoltrati**: `/v1/messages`,
-  `/v1/messages/count_tokens`, `/v1/models` e qualsiasi altro path.
-- **Disconnessioni**: se il client chiude a metà stream, il record viene
-  salvato con `completed = 0` e l'usage visto fino a quel momento.
-- **Upstream irraggiungibile**: risposta 502 in formato errore Anthropic.
-- `GET /_router/health` per controllare che il proxy sia attivo.
+- **Byte-for-byte pass-through.** The body reaches Anthropic exactly as the
+  client sends it: no re-serialization, so new or unknown fields and beta
+  features are not lost. All headers are forwarded except hop-by-hop ones and
+  `accept-encoding` (we drop it to receive the stream uncompressed so we can
+  read it).
+- **Stream tee.** The SSE response is passed to the client chunk by chunk; a
+  copy feeds the parser that extracts `usage` (input, output, cache
+  write/read), the actual model, the stop reason and errors.
+- **Every endpoint is forwarded**: `/v1/messages`,
+  `/v1/messages/count_tokens`, `/v1/models` and any other path.
+- **Disconnects**: if the client closes mid-stream, the record is saved with
+  `completed = 0` and the usage seen up to that point.
+- **Unreachable upstream**: a 502 response in Anthropic's error format.
+- `GET /_router/health` to check that the proxy is running.
 
 ## Privacy
 
-- Le credenziali **non** vengono mai salvate: si registra solo il tipo
-  (`x-api-key`, `bearer`, `none`). C'è un test che lo verifica sul file del DB.
-- Il testo dei prompt **non** viene salvato, salvo `--log-prompts`, e anche in
-  quel caso solo l'ultimo messaggio utente.
-- System prompt, sessione e `metadata.user_id` sono salvati solo come hash.
+- Credentials are **never** stored: only their kind is recorded (`x-api-key`,
+  `bearer`, `none`). A test checks this on the database file.
+- Prompt text is **not** stored unless `--log-prompts` is set, and even then
+  only the user's last message.
+- System prompt, session and `metadata.user_id` are stored only as hashes.
 
-## Le domande dello Step 1 e dove trovare la risposta
+## The Step 1 questions and where to find the answers
 
-| Domanda | Sezione del report |
+| Question | Report section |
 |---|---|
-| API key o token di abbonamento? | `auth kind` |
-| Quali endpoint e quali beta usa il client? | `endpoints`, `anthropic-beta values` |
-| Quante richieste vanno già su un modello piccolo? | `/v1/messages by model` |
-| Dove si concentra la spesa, quanto incide il cache? | colonne `cache_rd`, `hit%`, `cost$` |
-| L'hash di sessione distingue le conversazioni? | `sessions` (numero, durata, richieste per sessione) |
+| API key or subscription token? | `auth kind` |
+| Which endpoints and betas does the client use? | `endpoints`, `anthropic-beta values` |
+| How many requests already go to a small model? | `/v1/messages by model` |
+| Where does the spend concentrate, how much does the cache matter? | columns `cache_rd`, `hit%`, `cost$` |
+| Does the session hash tell conversations apart? | `sessions` (count, duration, requests per session) |
 
-### Verifiche manuali da fare
+### Manual checks to do
 
-1. **Modalità auto di Claude Code**: verifica che funzioni attraverso il proxy.
-2. **Thinking tra modelli**: risolta dalla documentazione. Quando una
-   richiesta contiene blocchi di thinking che il modello di destinazione non sa
-   leggere, l'API li scarta senza errore e senza fatturarli. Cambiare modello a
-   metà conversazione non fallisce, ma perde il ragionamento precedente e il
-   cache: per questo il router sceglie solo all'inizio della conversazione.
+1. **Claude Code auto mode**: check that it works through the proxy.
+2. **Thinking across models**: answered by the documentation. When a request
+   contains thinking blocks the target model cannot read, the API drops them
+   without an error and without billing them. Switching model mid-conversation
+   does not fail, but loses the earlier reasoning and the cache: that is why the
+   router only chooses at the start of a conversation.
 
-## Query utili
+## Useful queries
 
 ```sql
--- richieste più grandi (candidati a "contesto enorme")
+-- largest requests (candidates for "huge context")
 SELECT requested_model, est_input_tokens, input_tokens + cache_read_tokens AS real_in
 FROM requests WHERE path = '/v1/messages' ORDER BY real_in DESC LIMIT 20;
 
--- stima vs conteggio reale (per tarare l'euristica caratteri/token)
+-- estimate vs real count (to tune the characters/tokens heuristic)
 SELECT AVG(1.0 * est_input_tokens /
            NULLIF(input_tokens + cache_read_tokens + cache_creation_tokens, 0))
 FROM requests WHERE path = '/v1/messages';
 
--- distribuzione max_tokens / tool per modello richiesto
+-- max_tokens / tools distribution per requested model
 SELECT requested_model, max_tokens, tool_count, COUNT(*)
 FROM requests WHERE path = '/v1/messages'
 GROUP BY 1, 2, 3 ORDER BY 4 DESC;
 ```
 
-## Prezzi
+## Prices
 
-I prezzi sono già compilati con i valori ufficiali di Anthropic al 15/12/2026
-([pagina prezzi](https://platform.claude.com/docs/en/about-claude/pricing)), in
-USD per milione di token:
+Prices are pre-filled with Anthropic's official rates as of 2026-12-15
+([pricing page](https://platform.claude.com/docs/en/about-claude/pricing)), in
+USD per million tokens:
 
-- in `router.yaml` (`models.*.price`) per i modelli del catalogo;
-- in `pricing.example.json` anche per modelli più vecchi che il client può
-  ancora chiedere (Opus 5, Sonnet 5, Haiku 4.5). Le chiavi sono prefissi del
-  nome modello; vince il più lungo. I prezzi del file `--pricing` hanno la
-  precedenza su quelli di `router.yaml`.
+- in `router.yaml` (`models.*.price`) for the catalog models;
+- in `pricing.example.json` also for older models a client may still ask for
+  (Opus 5, Sonnet 5, Haiku 4.5). Keys are model-name prefixes; the longest
+  wins. Prices from the `--pricing` file take precedence over those in
+  `router.yaml`.
 
-Per avere il costo di tutto il traffico reale passa entrambi:
+To get the cost of all real traffic, pass both:
 `report --config router.yaml --pricing pricing.example.json`.
 
-Note sul calcolo:
+Notes on the calculation:
 
-- **Haiku 5.5 ha due fasce**: se il prompt (input + letture e scritture del
-  cache) supera i 100k token, la richiesta paga il prezzo più alto
-  (`long_context`). Per questo i costi sono calcolati richiesta per richiesta.
-- `cache_write` è la tariffa del cache a 5 minuti. Se il client usa il cache
-  a 1 ora (2× l'input invece di 1,25×), il costo delle scritture risulta
-  sottostimato: la risposta di Anthropic distingue le due durate, ma il proxy
-  per ora non legge quel dettaglio.
-- Non sono gestiti fast mode, Batch API e il moltiplicatore 1,1× per
-  l'inferenza solo USA.
+- **Haiku 5.5 has two bands**: if the prompt (input plus cache reads and
+  writes) exceeds 100k tokens, the request pays the higher rate
+  (`long_context`). That is why costs are computed request by request.
+- `cache_write` is the 5-minute cache rate. If the client uses the 1-hour cache
+  (2× input instead of 1.25×), the cost of writes is underestimated: Anthropic's
+  response distinguishes the two durations, but the proxy does not read that
+  detail yet.
+- Fast mode, the Batch API and the 1.1× multiplier for US-only inference are
+  not handled.
 
-## Prossimo step
+## Next step
 
-Slice 7 dell'app desktop: avvio al login, avviso all'uscita con il proxy
-attivo, pacchetto firmato.
+Slice 7 of the desktop app: start at login, a warning when quitting with the
+proxy running, signed package.
