@@ -8,13 +8,13 @@ MVP scope: Anthropic only, routing among Claude models (Haiku / Sonnet / Opus).
 - Step 2 ✅ shadow routing: YAML rules engine, decisions logged but NOT applied
 - Step 3 ✅ active routing: model rewrite + request adaptation (`adapt.rs`), retry original on 400, `fallback_to` on 429/5xx/529, `router/*` in `/v1/models`, sessions restored from the DB after restart. Needs real-world validation with Claude Code.
 - `replay` ✅ re-runs a config over the log (time-simulated sticky sessions); text rules need `--log-prompts` data
-- Desktop app (`crates/router-app`, Tauri 2 + SolidJS + tauri-specta): Slice 0 ✅ (menu bar, in-process proxy start/stop, external-instance detection, settings). Next: Slice 1 (live events, hot-reload config, Status screen), then launcher, costs, YAML + form rule editors. Plan in README.
+- Desktop app (`crates/router-app`, Tauri 2 + SolidJS + tauri-specta): Slice 0 ✅ (menu bar, in-process proxy, external-instance detection, settings), Slice 1 ✅ (live request events with cost estimates, config hot reload on file change, Status screen). Next: Slice 2 (Claude Code launcher in Ghostty), then costs dashboard, YAML + form rule editors. Plan in README.
 
 ## Stack
 Rust 2021, Cargo workspace. axum 0.8 + reqwest 0.12 (rustls), tokio, rusqlite (bundled), serde_yaml, regex, clap.
 
 ## Layout
-- `crates/router-core` — library: `proxy` (forward, tee, retries), `features`, `usage` (SSE parser), `router_config` + `routing` (rules engine), `adapt` (request rewrite for the chosen model), `store` (SQLite + migrations, session history), `report`, `replay` (re-run a config over the log)
+- `crates/router-core` — library: `proxy` (forward, tee, retries), `features`, `usage` (SSE parser), `router_config` + `routing` (rules engine), `adapt` (request rewrite for the chosen model), `store` (SQLite + migrations, session history), `report`, `replay` (re-run a config over the log), `events` (live `RequestEvent`s + `recent()`), `server` (start/stop/reload/subscribe)
 - `crates/router-cli` — binary `llm-router`: `serve`, `report`, `replay`, `check-config`, `explain`
 - `crates/router-app` — desktop app: SolidJS frontend in `src/` (typed IPC in generated `src/bindings.ts`), Rust in `src-tauri/` (`host.rs` runs the proxy via `router_core::server`, `settings.rs`, tray + commands in `lib.rs`). Not a default workspace member: root `cargo test` skips it.
 - `router.example.yaml` — reference config; a unit test loads it, keep it valid
@@ -28,6 +28,7 @@ Rust 2021, Cargo workspace. axum 0.8 + reqwest 0.12 (rustls), tokio, rusqlite (b
 - Report: `cargo run -p router-cli -- report --db ~/.llm-router/log.db --config router.yaml`
 - App: `cd crates/router-app && npm install && npm run tauri dev`; app tests `cargo test -p router-app`; frontend check `npm run build`
 - After changing a Tauri command or a type it exposes: `npm run bindings` (regenerates `src/bindings.ts`), never edit that file by hand
+- Reload the config of a running `serve`: `kill -HUP <pid>`
 - Replay a config over the log: `cargo run -p router-cli -- replay --db ~/.llm-router/log.db --config router.yaml`
 
 ## Invariants (do not break)
@@ -41,6 +42,8 @@ Rust 2021, Cargo workspace. axum 0.8 + reqwest 0.12 (rustls), tokio, rusqlite (b
 - Listen on loopback only unless `--allow-remote`.
 - Model capabilities (thinking modes, forced tool use, sampling params) come from Anthropic's model docs: when docs say nothing, default to the conservative value and say so in a comment.
 - `router-core` must stay UI-agnostic: no Tauri or CLI dependencies in it. The app and the CLI both start the proxy through `router_core::server`.
+- `Engine::reload` swaps the compiled config but keeps sticky sessions; never reset sessions on reload.
+- Types sent to the frontend (`events::RequestEvent`, app structs) avoid `i64`/`u64` (specta rejects BigInt): use `u32`/`f64`. `router-core` derives `specta::Type` only behind its `specta` feature.
 - Tauri commands only need `#[tauri::command]` (tauri-specta rc.30 reads Tauri's metadata); keep `specta`/`tauri-specta`/`specta-typescript` pinned with `=`.
 
 ## Guardrails

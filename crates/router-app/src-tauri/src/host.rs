@@ -4,6 +4,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use router_core::config::{ProxyConfig, RoutingMode};
+use router_core::events::RequestEvent;
+use router_core::report::Pricing;
 use router_core::router_config::RouterConfig;
 use router_core::routing::Engine;
 use router_core::server::{self, PortState, RunningServer};
@@ -52,14 +54,38 @@ enum HostState {
 
 pub struct ProxyHost {
     state: Mutex<HostState>,
+    /// Prices used to estimate the cost of live events.
+    pricing: std::sync::RwLock<Pricing>,
 }
 
 impl Default for ProxyHost {
     fn default() -> Self {
         Self {
             state: Mutex::new(HostState::Stopped),
+            pricing: std::sync::RwLock::new(build_pricing(None)),
         }
     }
+}
+
+/// Prices from the router config, completed with the bundled price list
+/// (which also covers older models a client may still request).
+pub fn build_pricing(cfg: Option<&RouterConfig>) -> Pricing {
+    let mut p = Pricing::default();
+    if let Some(c) = cfg {
+        p.merge_router_config(c);
+    }
+    let bundled: Pricing =
+        serde_json::from_str(include_str!("../../../../pricing.example.json")).unwrap_or_default();
+    for (model, price) in bundled.models {
+        p.models.entry(model).or_insert(price);
+    }
+    p
+}
+
+/// Loads the router config, creating it from the example the first time.
+pub fn load_config(path: &Path) -> Result<RouterConfig, String> {
+    ensure_config(path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    RouterConfig::load(path).map_err(|e| format!("{e:#}"))
 }
 
 fn status_of(state: &HostState, settings_listen: &str) -> ProxyStatus {
@@ -98,14 +124,15 @@ fn status_of(state: &HostState, settings_listen: &str) -> ProxyStatus {
     }
 }
 
-fn build_engine(s: &AppSettings) -> Result<Option<Engine>, String> {
+fn build_engine(s: &AppSettings, rc: Option<RouterConfig>) -> Result<Option<Engine>, String> {
     let mode: RoutingMode = s.mode.into();
     if mode == RoutingMode::Observe {
         return Ok(None);
     }
-    let path = Path::new(&s.config_path);
-    ensure_config(path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
-    let rc = RouterConfig::load(path).map_err(|e| format!("{e:#}"))?;
+    let rc = match rc {
+        Some(rc) => rc,
+        None => load_config(Path::new(&s.config_path))?,
+    };
     Engine::new(rc).map(Some).map_err(|e| format!("{e:#}"))
 }
 
@@ -119,7 +146,7 @@ impl ProxyHost {
         if matches!(*state, HostState::Running { .. }) {
             return status_of(&state, &s.listen);
         }
-        *state = match Self::try_start(s).await {
+        *state = match self.try_start(s).await {
             Ok(st) => st,
             Err(message) => HostState::Error {
                 message,
@@ -131,7 +158,7 @@ impl ProxyHost {
         st
     }
 
-    async fn try_start(s: &AppSettings) -> Result<HostState, String> {
+    async fn try_start(&self, s: &AppSettings) -> Result<HostState, String> {
         s.validate()?;
         let listen = s
             .listen
@@ -158,7 +185,17 @@ impl ProxyHost {
             mode: s.mode.into(),
             ..Default::default()
         };
-        let engine = build_engine(s)?;
+        // In observe mode the config is only used for prices, so a broken
+        // file must not stop the proxy.
+        let rc = load_config(Path::new(&s.config_path));
+        if let Ok(rc) = &rc {
+            *self.pricing.write().expect("pricing lock") = build_pricing(Some(rc));
+        }
+        let engine = match (s.mode, rc) {
+            (crate::settings::AppMode::Observe, _) => None,
+            (_, Ok(rc)) => build_engine(s, Some(rc))?,
+            (_, Err(e)) => return Err(e),
+        };
         let server = server::start(cfg, engine)
             .await
             .map_err(|e| format!("{e:#}"))?;
@@ -187,6 +224,35 @@ impl ProxyHost {
         Ok(status_of(&state, &s.listen))
     }
 
+    /// Live events of the proxy started by this app, if any.
+    pub async fn subscribe(&self) -> Option<tokio::sync::broadcast::Receiver<RequestEvent>> {
+        match &*self.state.lock().await {
+            HostState::Running { server, .. } => Some(server.subscribe()),
+            _ => None,
+        }
+    }
+
+    pub fn pricing(&self) -> Pricing {
+        self.pricing.read().expect("pricing lock").clone()
+    }
+
+    /// Re-reads the router config and applies it without restarting.
+    /// Returns a message for the UI; an invalid config keeps the previous one.
+    pub async fn reload(&self, s: &AppSettings) -> Result<String, String> {
+        let rc = load_config(Path::new(&s.config_path))?;
+        *self.pricing.write().expect("pricing lock") = build_pricing(Some(&rc));
+        match &*self.state.lock().await {
+            HostState::Running { server, .. } if server.mode != RoutingMode::Observe => {
+                server.reload_config(rc).map_err(|e| format!("{e:#}"))?;
+                Ok("Router config reloaded.".into())
+            }
+            HostState::Running { .. } => {
+                Ok("Config is valid. Prices updated; observe mode does not use rules.".into())
+            }
+            _ => Ok("Config is valid; it will be used when the proxy starts.".into()),
+        }
+    }
+
     pub async fn is_running(&self) -> bool {
         matches!(*self.state.lock().await, HostState::Running { .. })
     }
@@ -209,6 +275,21 @@ mod tests {
             config_path: dir.join("router.yaml").to_string_lossy().into_owned(),
             ..Default::default()
         }
+    }
+
+    /// Minimal HTTP POST over a raw socket (the app does not depend on reqwest).
+    async fn reqwest_free_post(listen: &str) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let body = r#"{"model":"claude-opus-5-5","max_tokens":1,"messages":[]}"#;
+        let mut sock = tokio::net::TcpStream::connect(listen).await.unwrap();
+        let req = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: {listen}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        sock.read_to_string(&mut out).await.unwrap();
+        out.split_whitespace().nth(1).unwrap().parse().unwrap()
     }
 
     fn free_port() -> String {
@@ -237,6 +318,30 @@ mod tests {
         );
 
         assert_eq!(host.stop(&s).await.unwrap().state, ProxyState::Stopped);
+    }
+
+    #[tokio::test]
+    async fn reload_and_events() {
+        let s = settings(&free_port());
+        let host = ProxyHost::default();
+        assert_eq!(host.start(&s).await.state, ProxyState::Running);
+        let mut rx = host.subscribe().await.expect("running proxy has events");
+        // Upstream is unreachable: the request still produces an event.
+        let status = reqwest_free_post(&s.listen).await;
+        assert_eq!(status, 502);
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev.requested_model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(host.reload(&s).await.unwrap(), "Router config reloaded.");
+
+        std::fs::write(&s.config_path, "nope: [").unwrap();
+        assert!(host.reload(&s).await.is_err(), "invalid config is reported");
+        host.stop(&s).await.unwrap();
+        assert!(host.subscribe().await.is_none());
+        // Bundled prices cover models outside the catalog.
+        assert!(host.pricing().lookup("claude-sonnet-5").is_some());
     }
 
     #[tokio::test]

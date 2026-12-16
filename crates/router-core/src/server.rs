@@ -17,6 +17,7 @@ use crate::store::{SqliteHistory, Store};
 pub struct RunningServer {
     pub addr: SocketAddr,
     pub mode: RoutingMode,
+    state: AppState,
     shutdown: Option<oneshot::Sender<()>>,
     join: JoinHandle<std::io::Result<()>>,
 }
@@ -34,7 +35,8 @@ pub async fn start(cfg: ProxyConfig, engine: Option<Engine>) -> Result<RunningSe
         (_, e) => e,
     };
     let store = Store::spawn_writer(&cfg.db_path)?;
-    let app = build_router(AppState::new(cfg.clone(), store, engine)?);
+    let state = AppState::new(cfg.clone(), store, engine)?;
+    let app = build_router(state.clone());
     let listener = tokio::net::TcpListener::bind(cfg.listen)
         .await
         .with_context(|| format!("binding {}", cfg.listen))?;
@@ -50,12 +52,23 @@ pub async fn start(cfg: ProxyConfig, engine: Option<Engine>) -> Result<RunningSe
     Ok(RunningServer {
         addr,
         mode: cfg.mode,
+        state,
         shutdown: Some(tx),
         join,
     })
 }
 
 impl RunningServer {
+    /// Live events for completed requests.
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<crate::events::RequestEvent> {
+        self.state.subscribe()
+    }
+
+    /// Replaces the router config without restarting (shadow/active mode).
+    pub fn reload_config(&self, cfg: crate::router_config::RouterConfig) -> Result<()> {
+        self.state.reload_config(cfg)
+    }
+
     /// Stops accepting connections and waits up to `grace` for in-flight
     /// responses (long streams) to finish, then aborts them.
     pub async fn stop(mut self, grace: Duration) -> Result<()> {
@@ -154,6 +167,40 @@ mod tests {
         );
         srv.stop(Duration::from_secs(2)).await.unwrap();
         assert_eq!(probe(addr).await, PortState::Free);
+    }
+
+    #[tokio::test]
+    async fn publishes_events_and_rejects_reload_in_observe_mode() {
+        let srv = start(cfg("127.0.0.1:0"), None).await.unwrap();
+        let mut rx = srv.subscribe();
+        // Upstream is unreachable: the proxy answers 502 and logs the request.
+        let r = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(format!("http://{}/v1/messages", srv.addr))
+            .body(r#"{"model":"claude-opus-5-5","max_tokens":1,"messages":[]}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 502);
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((ev.path.as_str(), ev.status), ("/v1/messages", 502));
+        assert_eq!(ev.requested_model.as_deref(), Some("claude-opus-5-5"));
+        assert!(ev.error.is_some());
+
+        let rc = crate::router_config::RouterConfig::from_yaml(include_str!(
+            "../../../router.example.yaml"
+        ))
+        .unwrap();
+        assert!(
+            srv.reload_config(rc).is_err(),
+            "observe mode has no config to reload"
+        );
+        srv.stop(Duration::from_secs(2)).await.unwrap();
     }
 
     #[tokio::test]

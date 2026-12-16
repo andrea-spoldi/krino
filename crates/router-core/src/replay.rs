@@ -341,7 +341,7 @@ mod tests {
         insert(&conn, &rec("b1", 3_000, opus("B", b), false, None)).unwrap();
 
         let mut pricing = Pricing::default();
-        pricing.merge_router_config(engine().config());
+        pricing.merge_router_config(&engine().config());
         let rep = run(&conn, &engine(), 0, Some(&pricing), 10).unwrap();
 
         assert_eq!((rep.rows_read, rep.replayed), (3, 3));

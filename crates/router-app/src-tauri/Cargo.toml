@@ -14,7 +14,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 anyhow.workspace = true
-router-core = { path = "../../router-core" }
+router-core = { path = "../../router-core", features = ["specta"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

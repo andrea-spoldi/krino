@@ -151,6 +151,7 @@ async fn main() -> Result<()> {
                 mode: mode.into(),
                 ..Default::default()
             };
+            let reload_path = config.clone().filter(|_| mode != Mode::Observe);
             let engine = match (mode, config) {
                 (Mode::Observe, _) => None,
                 (_, Some(path)) => {
@@ -180,7 +181,7 @@ async fn main() -> Result<()> {
                 "point Claude Code at it: export ANTHROPIC_BASE_URL=http://{}",
                 srv.addr
             );
-            tokio::signal::ctrl_c().await?;
+            wait_for_shutdown(&srv, reload_path.as_deref()).await?;
             tracing::info!("shutting down");
             srv.stop(std::time::Duration::from_secs(5)).await?;
         }
@@ -282,6 +283,36 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Waits for Ctrl-C. On Unix, SIGHUP reloads the router config in place
+/// (sticky sessions are kept); an invalid config is reported and ignored.
+async fn wait_for_shutdown(
+    srv: &server::RunningServer,
+    config: Option<&std::path::Path>,
+) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut hup = signal(SignalKind::hangup())?;
+        loop {
+            tokio::select! {
+                r = tokio::signal::ctrl_c() => return Ok(r?),
+                _ = hup.recv() => match config {
+                    Some(path) => match RouterConfig::load(path).and_then(|rc| srv.reload_config(rc)) {
+                        Ok(()) => tracing::info!(config = %path.display(), "router config reloaded"),
+                        Err(e) => tracing::error!(error = %format!("{e:#}"), "reload failed; keeping the previous config"),
+                    },
+                    None => tracing::warn!("SIGHUP ignored: observe mode has no router config"),
+                },
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (srv, config);
+        Ok(tokio::signal::ctrl_c().await?)
+    }
 }
 
 /// Start of the time window, in ms since the epoch (0 = everything).

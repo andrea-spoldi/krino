@@ -117,6 +117,7 @@ impl Store {
     pub fn spawn_writer(path: &Path) -> Result<StoreHandle> {
         let conn = Self::open(path)?;
         let (tx, mut rx) = mpsc::unbounded_channel::<LogRecord>();
+        let (events, _) = tokio::sync::broadcast::channel(256);
         std::thread::Builder::new()
             .name("llm-router-store".into())
             .spawn(move || {
@@ -126,7 +127,7 @@ impl Store {
                     }
                 }
             })?;
-        Ok(StoreHandle { tx })
+        Ok(StoreHandle { tx, events })
     }
 }
 
@@ -171,10 +172,19 @@ impl crate::routing::SessionHistory for SqliteHistory {
 #[derive(Clone)]
 pub struct StoreHandle {
     tx: mpsc::UnboundedSender<LogRecord>,
+    events: tokio::sync::broadcast::Sender<crate::events::RequestEvent>,
 }
 
 impl StoreHandle {
+    /// Live events for completed requests. A slow subscriber skips events
+    /// (`RecvError::Lagged`) rather than slowing the proxy down.
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<crate::events::RequestEvent> {
+        self.events.subscribe()
+    }
+
     pub fn log(&self, rec: LogRecord) {
+        // No subscribers is the normal case for the CLI: ignore the error.
+        let _ = self.events.send(crate::events::RequestEvent::from(&rec));
         if self.tx.send(rec).is_err() {
             tracing::error!("store writer is gone; dropping log record");
         }

@@ -7,6 +7,7 @@
 
 pub mod adapt;
 pub mod config;
+pub mod events;
 pub mod features;
 pub mod proxy;
 pub mod replay;

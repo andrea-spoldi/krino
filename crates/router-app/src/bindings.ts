@@ -14,6 +14,10 @@ export const commands = {
 	getSettings: (options?: InvokeOptions) => __TAURI_INVOKE<AppSettings_Serialize>("get_settings", undefined, options),
 	/** Saves settings. A running proxy is restarted so they take effect. */
 	saveSettings: (settings: AppSettings_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ProxyStatus_Serialize>("save_settings", { settings }, options),
+	/** The latest requests from the log (newest first), with cost estimates. */
+	recentRequests: (limit: number, options?: InvokeOptions) => __TAURI_INVOKE<RequestEvent_Serialize[]>("recent_requests", { limit }, options),
+	/** Re-reads the router config and applies it without restarting the proxy. */
+	reloadConfig: (options?: InvokeOptions) => __TAURI_INVOKE<ConfigReload>("reload_config", undefined, options),
 };
 
 /** Built-in Tauri events */
@@ -83,6 +87,12 @@ export type AppSettings_Serialize = {
 	terminal: TerminalKind,
 };
 
+/**  Outcome of a router config reload, for the UI. */
+export type ConfigReload = {
+	ok: boolean,
+	message: string,
+};
+
 export type ProxyState = "stopped" | 
 /**  Started by this app. */
 "running" | 
@@ -106,6 +116,72 @@ export type ProxyStatus_Serialize = {
 	mode: string | null,
 	listen: string,
 	message: string | null,
+};
+
+export type RequestEvent = RequestEvent_Serialize | RequestEvent_Deserialize;
+
+export type RequestEvent_Deserialize = {
+	id: string,
+	/**  Milliseconds since the Unix epoch. */
+	ts_ms: number | null,
+	method: string,
+	path: string,
+	status: number,
+	/**  Model in the client's request (may be `router/<profile>`). */
+	requested_model?: string | null,
+	/**  Model that answered. */
+	served_model?: string | null,
+	/**  "shadow" or "active" when a routing decision was computed. */
+	routing_mode?: string | null,
+	rule?: string | null,
+	/**  Model picked by the routing decision. */
+	decision_model?: string | null,
+	fallback?: string | null,
+	adaptations: string[],
+	input_tokens?: number | null,
+	output_tokens?: number | null,
+	cache_read_tokens?: number | null,
+	cache_write_tokens?: number | null,
+	ttfb_ms?: number | null,
+	total_ms?: number | null,
+	completed: boolean,
+	error?: string | null,
+	/**  Estimated cost on the served model (needs prices). */
+	cost_usd?: number | null,
+	/**  Estimated cost had the requested model served it (same tokens). */
+	requested_cost_usd?: number | null,
+};
+
+export type RequestEvent_Serialize = {
+	id: string,
+	/**  Milliseconds since the Unix epoch. */
+	ts_ms: number | null,
+	method: string,
+	path: string,
+	status: number,
+	/**  Model in the client's request (may be `router/<profile>`). */
+	requested_model: string | null,
+	/**  Model that answered. */
+	served_model: string | null,
+	/**  "shadow" or "active" when a routing decision was computed. */
+	routing_mode: string | null,
+	rule: string | null,
+	/**  Model picked by the routing decision. */
+	decision_model: string | null,
+	fallback: string | null,
+	adaptations: string[],
+	input_tokens: number | null,
+	output_tokens: number | null,
+	cache_read_tokens: number | null,
+	cache_write_tokens: number | null,
+	ttfb_ms: number | null,
+	total_ms: number | null,
+	completed: boolean,
+	error: string | null,
+	/**  Estimated cost on the served model (needs prices). */
+	cost_usd: number | null,
+	/**  Estimated cost had the requested model served it (same tokens). */
+	requested_cost_usd: number | null,
 };
 
 /**  Terminal used to launch Claude Code. */

@@ -201,6 +201,11 @@ modalità attiva i profili compaiono in `/v1/models` come `router/<profilo>`.
 Per tornare indietro basta riavviare con `--mode shadow` o `--mode observe`,
 oppure togliere `ANTHROPIC_BASE_URL`.
 
+Per applicare modifiche a `router.yaml` senza riavviare, manda `SIGHUP` al
+processo (`kill -HUP <pid>`): le conversazioni in corso restano sul loro
+modello, e una configurazione non valida viene segnalata nel log lasciando
+attiva quella precedente.
+
 ### Cosa viene modificato nella richiesta
 
 Solo quando il modello scelto è diverso da quello chiesto, o il tier imposta un
@@ -262,6 +267,18 @@ impostazioni). Le impostazioni dell'app stanno in `settings.json` nella
 cartella di configurazione dell'app. Se sulla porta c'è già un `llm-router
 serve`, l'app lo mostra come "External" e lo usa senza avviarne un secondo.
 
+La schermata **Status** mostra le richieste in tempo reale: modello chiesto e
+modello servito, regola applicata, token, latenza, fallback ed errori, e il
+costo stimato confrontato con quello sul modello chiesto. In modalità ombra
+indica quale modello il router *avrebbe* scelto. I prezzi vengono da
+`router.yaml`, completati con `pricing.example.json` per i modelli fuori
+catalogo.
+
+Quando `router.yaml` cambia su disco, l'app lo ricarica entro un paio di
+secondi senza riavviare il proxy. Le conversazioni in corso restano sul loro
+modello, e una configurazione non valida viene segnalata lasciando attiva
+quella precedente. C'è anche il pulsante "Reload config".
+
 Dopo aver cambiato un comando o un tipo esposto al frontend, rigenera i tipi
 TypeScript con `npm run bindings`.
 
@@ -270,7 +287,7 @@ Stato:
 | Slice | Contenuto | Stato |
 |---|---|---|
 | 0 | Barra dei menu, proxy in-process con start/stop, rilevamento porta occupata, impostazioni | ✅ |
-| 1 | Eventi live dal core, configurazione ricaricabile, schermata Stato | |
+| 1 | Eventi live dal core, configurazione ricaricabile, schermata Stato | ✅ |
 | 2 | Launcher di Claude Code in Ghostty (o altro terminale) con profilo | |
 | 3 | Dashboard dei costi | |
 | 4 | Editor YAML delle regole con validazione e anteprima `replay` | |
@@ -374,5 +391,5 @@ Note sul calcolo:
 
 ## Prossimo step
 
-Slice 1 dell'app desktop: eventi live dal core, configurazione ricaricabile,
-schermata Stato con le richieste in tempo reale.
+Slice 2 dell'app desktop: launcher di Claude Code in Ghostty (o nel terminale
+scelto), con profilo selezionabile.

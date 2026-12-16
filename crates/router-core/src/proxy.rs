@@ -77,6 +77,21 @@ impl AppState {
     }
 }
 
+impl AppState {
+    /// Live events for completed requests.
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<crate::events::RequestEvent> {
+        self.inner.store.subscribe()
+    }
+
+    /// Replaces the router config without restarting. Sticky sessions are kept.
+    pub fn reload_config(&self, cfg: crate::router_config::RouterConfig) -> anyhow::Result<()> {
+        match &self.inner.engine {
+            Some(e) => e.reload(cfg),
+            None => anyhow::bail!("the proxy runs in observe mode: no router config is in use"),
+        }
+    }
+}
+
 impl Inner {
     /// The engine, when decisions are computed in the current mode.
     fn engine(&self) -> Option<&Engine> {

@@ -15,6 +15,8 @@ use tauri::{AppHandle, Emitter, Manager, State, WindowEvent, Wry};
 use tokio::sync::Mutex;
 
 use host::{ProxyHost, ProxyState, ProxyStatus};
+use router_core::events::RequestEvent;
+use serde::{Deserialize, Serialize};
 use settings::AppSettings;
 
 pub struct AppState {
@@ -30,6 +32,67 @@ struct TrayItems {
 }
 
 const STATUS_EVENT: &str = "proxy-status";
+const REQUEST_EVENT: &str = "request";
+const CONFIG_EVENT: &str = "config-reloaded";
+
+/// Outcome of a router config reload, for the UI.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+pub struct ConfigReload {
+    pub ok: bool,
+    pub message: String,
+}
+
+/// Starts the proxy and, if it runs in this process, forwards its live events
+/// (with cost estimates) to the window. The forwarder ends with the proxy.
+async fn start_and_forward(app: &AppHandle, s: &AppSettings) -> ProxyStatus {
+    let state = app.state::<AppState>();
+    let st = state.host.start(s).await;
+    if let Some(mut rx) = state.host.subscribe().await {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            use tokio::sync::broadcast::error::RecvError;
+            loop {
+                match rx.recv().await {
+                    Ok(mut ev) => {
+                        ev.price(&app.state::<AppState>().host.pricing());
+                        let _ = app.emit(REQUEST_EVENT, ev);
+                    }
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+    st
+}
+
+/// Reloads the router config when the file changes on disk (checked every
+/// two seconds), so edits made in any editor apply without a restart.
+fn watch_config(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut last: Option<(String, Option<std::time::SystemTime>)> = None;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let state = app.state::<AppState>();
+            let s = state.settings.lock().await.clone();
+            let mtime = std::fs::metadata(&s.config_path)
+                .and_then(|m| m.modified())
+                .ok();
+            let current = (s.config_path.clone(), mtime);
+            let changed =
+                matches!(&last, Some((path, old)) if *path == current.0 && *old != current.1);
+            last = Some(current);
+            if changed && mtime.is_some() {
+                let outcome = match state.host.reload(&s).await {
+                    Ok(message) => ConfigReload { ok: true, message },
+                    Err(message) => ConfigReload { ok: false, message },
+                };
+                tracing::info!(ok = outcome.ok, message = %outcome.message, "router config changed on disk");
+                let _ = app.emit(CONFIG_EVENT, outcome);
+            }
+        }
+    });
+}
 
 fn status_line(st: &ProxyStatus) -> String {
     let mode = st.mode.as_deref().unwrap_or("-");
@@ -63,7 +126,7 @@ async fn get_status(state: State<'_, AppState>) -> Result<ProxyStatus, String> {
 #[tauri::command]
 async fn start_proxy(app: AppHandle, state: State<'_, AppState>) -> Result<ProxyStatus, String> {
     let s = state.settings.lock().await.clone();
-    let st = state.host.start(&s).await;
+    let st = start_and_forward(&app, &s).await;
     publish(&app, &st);
     Ok(st)
 }
@@ -95,12 +158,46 @@ async fn save_settings(
     *state.settings.lock().await = settings.clone();
     let st = if state.host.is_running().await {
         state.host.stop(&settings).await?;
-        state.host.start(&settings).await
+        start_and_forward(&app, &settings).await
     } else {
         state.host.status(&settings).await
     };
     publish(&app, &st);
     Ok(st)
+}
+
+/// The latest requests from the log (newest first), with cost estimates.
+#[tauri::command]
+async fn recent_requests(
+    state: State<'_, AppState>,
+    limit: u32,
+) -> Result<Vec<RequestEvent>, String> {
+    let s = state.settings.lock().await.clone();
+    let pricing = state.host.pricing();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = router_core::Store::open(std::path::Path::new(&s.db_path))
+            .map_err(|e| format!("{e:#}"))?;
+        let mut events =
+            router_core::events::recent(&conn, limit.min(1000)).map_err(|e| format!("{e:#}"))?;
+        for ev in &mut events {
+            ev.price(&pricing);
+        }
+        Ok(events)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Re-reads the router config and applies it without restarting the proxy.
+#[tauri::command]
+async fn reload_config(app: AppHandle, state: State<'_, AppState>) -> Result<ConfigReload, String> {
+    let s = state.settings.lock().await.clone();
+    let outcome = match state.host.reload(&s).await {
+        Ok(message) => ConfigReload { ok: true, message },
+        Err(message) => ConfigReload { ok: false, message },
+    };
+    let _ = app.emit(CONFIG_EVENT, outcome.clone());
+    Ok(outcome)
 }
 
 pub fn specta_builder() -> tauri_specta::Builder<Wry> {
@@ -109,7 +206,9 @@ pub fn specta_builder() -> tauri_specta::Builder<Wry> {
         start_proxy,
         stop_proxy,
         get_settings,
-        save_settings
+        save_settings,
+        recent_requests,
+        reload_config
     ])
 }
 
@@ -165,7 +264,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                                     message: Some(message),
                                 })
                         } else {
-                            state.host.start(&s).await
+                            start_and_forward(&app, &s).await
                         };
                         publish(&app, &st);
                     });
@@ -218,12 +317,12 @@ pub fn run() {
                 settings_path,
             });
             build_tray(app.handle())?;
+            watch_config(app.handle().clone());
             if autostart {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    let state = handle.state::<AppState>();
-                    let s = state.settings.lock().await.clone();
-                    let st = state.host.start(&s).await;
+                    let s = handle.state::<AppState>().settings.lock().await.clone();
+                    let st = start_and_forward(&handle, &s).await;
                     publish(&handle, &st);
                 });
             }

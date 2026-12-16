@@ -20,6 +20,11 @@ sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+# Optional: derives TypeScript types for the desktop app (no Tauri dependency).
+specta = { version = "=2.0.0-rc.29", features = ["derive"], optional = true }
+
+[features]
+specta = ["dep:specta"]
 
 [dev-dependencies]
 http-body-util.workspace = true

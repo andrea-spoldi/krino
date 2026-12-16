@@ -12,7 +12,7 @@
 //!    router has never seen keeps the client's model.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -57,26 +57,15 @@ struct SessionState {
     last_seen: Instant,
 }
 
-pub struct Engine {
-    cfg: RouterConfig,
+/// Everything derived from one config; replaced as a whole on reload.
+struct Compiled {
+    cfg: Arc<RouterConfig>,
     profiles: HashMap<String, Profile>,
-    sessions: Mutex<HashMap<String, SessionState>>,
     ttl: Duration,
-    history: Option<Box<dyn SessionHistory>>,
 }
 
-/// What the rules picked before session handling.
-#[derive(Debug, Clone)]
-struct Pick {
-    rule: String,
-    tier: String,
-    model: String,
-    effort: Option<Effort>,
-    reason: String,
-}
-
-impl Engine {
-    pub fn new(cfg: RouterConfig) -> anyhow::Result<Self> {
+impl Compiled {
+    fn build(cfg: RouterConfig) -> anyhow::Result<Self> {
         let profiles = cfg
             .profiles
             .iter()
@@ -92,12 +81,49 @@ impl Engine {
             .collect::<anyhow::Result<_>>()?;
         let ttl = Duration::from_secs(cfg.session.ttl_minutes * 60);
         Ok(Self {
-            cfg,
+            cfg: Arc::new(cfg),
             profiles,
-            sessions: Mutex::new(HashMap::new()),
             ttl,
+        })
+    }
+}
+
+pub struct Engine {
+    compiled: RwLock<Arc<Compiled>>,
+    /// Survives config reloads: conversations keep their model.
+    sessions: Mutex<HashMap<String, SessionState>>,
+    history: Option<Box<dyn SessionHistory>>,
+}
+
+/// What the rules picked before session handling.
+#[derive(Debug, Clone)]
+struct Pick {
+    rule: String,
+    tier: String,
+    model: String,
+    effort: Option<Effort>,
+    reason: String,
+}
+
+impl Engine {
+    pub fn new(cfg: RouterConfig) -> anyhow::Result<Self> {
+        Ok(Self {
+            compiled: RwLock::new(Arc::new(Compiled::build(cfg)?)),
+            sessions: Mutex::new(HashMap::new()),
             history: None,
         })
+    }
+
+    fn snapshot(&self) -> Arc<Compiled> {
+        self.compiled.read().expect("engine lock").clone()
+    }
+
+    /// Swaps in a new config. Sticky sessions are kept: a conversation stays
+    /// on its model even if the new rules would pick another one.
+    pub fn reload(&self, cfg: RouterConfig) -> anyhow::Result<()> {
+        let compiled = Arc::new(Compiled::build(cfg)?);
+        *self.compiled.write().expect("engine lock") = compiled;
+        Ok(())
     }
 
     /// Lets the engine recover a conversation's model after a restart.
@@ -106,8 +132,9 @@ impl Engine {
         self
     }
 
-    pub fn config(&self) -> &RouterConfig {
-        &self.cfg
+    /// The config in use (a snapshot: a later reload does not change it).
+    pub fn config(&self) -> Arc<RouterConfig> {
+        self.snapshot().cfg.clone()
     }
 
     /// Decides and records the session state.
@@ -124,13 +151,14 @@ impl Engine {
     /// True if the profile `f` would use has rules that read prompt text
     /// (`last_user_message` / `system_prompt`).
     pub fn text_rules(&self, f: &RequestFeatures) -> (bool, bool) {
+        let c = self.snapshot();
         let name = f
             .model
             .as_deref()
             .and_then(|m| m.strip_prefix(ROUTER_PREFIX))
-            .filter(|p| self.profiles.contains_key(*p))
-            .unwrap_or(&self.cfg.default_profile);
-        let rules = &self.profiles[name].rules;
+            .filter(|p| c.profiles.contains_key(*p))
+            .unwrap_or(&c.cfg.default_profile);
+        let rules = &c.profiles[name].rules;
         (
             rules.iter().any(|r| r.last_user_message.is_some()),
             rules.iter().any(|r| r.system_prompt.is_some()),
@@ -143,22 +171,23 @@ impl Engine {
     }
 
     fn decide_at(&self, f: &RequestFeatures, now: Instant, commit: bool) -> Decision {
+        let c = self.snapshot();
         let requested = f.model.clone().unwrap_or_default();
         let (profile_name, via_router_model, mut note) = match requested.strip_prefix(ROUTER_PREFIX)
         {
-            Some(p) if self.profiles.contains_key(p) => (p.to_string(), true, String::new()),
+            Some(p) if c.profiles.contains_key(p) => (p.to_string(), true, String::new()),
             Some(p) => (
-                self.cfg.default_profile.clone(),
+                c.cfg.default_profile.clone(),
                 true,
                 format!("unknown profile '{p}', using default; "),
             ),
-            None => (self.cfg.default_profile.clone(), false, String::new()),
+            None => (c.cfg.default_profile.clone(), false, String::new()),
         };
-        let profile = &self.profiles[&profile_name];
+        let profile = &c.profiles[&profile_name];
         let requested_rank = if via_router_model {
             None
         } else {
-            self.cfg.rank_of(&requested)
+            c.cfg.rank_of(&requested)
         };
 
         let keep = |rule: &str, reason: String| Decision {
@@ -183,11 +212,11 @@ impl Engine {
         }
 
         // 3. rules
-        let mut pick = self.pick_by_rules(profile, f);
+        let mut pick = c.pick_by_rules(profile, f);
 
         // 4. constraints
-        if !self.fits(&pick.model, f) {
-            match self.smallest_fitting_tier(self.rank(&pick.model), f) {
+        if !c.fits(&pick.model, f) {
+            match c.smallest_fitting_tier(c.rank(&pick.model), f) {
                 Some((tier, model, effort)) => {
                     pick.reason = format!(
                         "{}; '{}' does not fit, moved to tier '{tier}'",
@@ -216,7 +245,7 @@ impl Engine {
         // 5. never above what the client asked for
         if profile.spec.client_model_policy == ClientModelPolicy::DowngradeOnly {
             if let Some(rr) = requested_rank {
-                if self.rank(&pick.model) > rr {
+                if c.rank(&pick.model) > rr {
                     pick = Pick {
                         rule: "capped:requested".into(),
                         tier: "-".into(),
@@ -248,18 +277,18 @@ impl Engine {
         let key = &format!("{profile_name}|{raw_key}");
         let mut sessions = self.sessions.lock().expect("sessions lock");
         if sessions.len() > 10_000 {
-            sessions.retain(|_, s| now.duration_since(s.last_seen) < self.ttl);
+            sessions.retain(|_, s| now.duration_since(s.last_seen) < c.ttl);
         }
         let mut existing = sessions
             .get(key)
-            .filter(|s| now.duration_since(s.last_seen) < self.ttl)
+            .filter(|s| now.duration_since(s.last_seen) < c.ttl)
             .cloned();
         let in_progress = f.message_count > 1;
         if existing.is_none() && in_progress {
             if let Some(m) = self.history.as_ref().and_then(|h| h.last_model(raw_key)) {
                 note.push_str("session restored from log; ");
                 existing = Some(SessionState {
-                    tier: self.tier_of(&m),
+                    tier: c.tier_of(&m),
                     model: m,
                     effort: None,
                     last_seen: now,
@@ -273,7 +302,7 @@ impl Engine {
                 // to the default tier is not a reason to switch model.
                 let escalate = profile.spec.allow_escalation
                     && pick.rule != "default"
-                    && self.rank(&pick.model) > self.rank(&s.model);
+                    && c.rank(&pick.model) > c.rank(&s.model);
                 if escalate {
                     note.push_str(&format!("session escalated from '{}'; ", s.model));
                     Pick {
@@ -320,7 +349,9 @@ impl Engine {
         }
         decision(result, &note)
     }
+}
 
+impl Compiled {
     fn pick_by_rules(&self, profile: &Profile, f: &RequestFeatures) -> Pick {
         let (rule, tier_name) = profile
             .rules
@@ -590,6 +621,35 @@ mod tests {
             ("sticky", "claude-haiku-5-5")
         );
         assert!(d.reason.contains("restored"), "{}", d.reason);
+    }
+
+    #[test]
+    fn reload_applies_new_rules_and_keeps_sessions() {
+        let e = engine();
+        let mut f = feats("router/risparmio", "spiega questo");
+        f.session_key = Some("r1".into());
+        assert_eq!(e.decide(&f).model, "claude-haiku-5-5");
+
+        // New config: risparmio now defaults to sonnet and has no rules.
+        let yaml = include_str!("../../../router.example.yaml").replace(
+            "  risparmio:\n    client_model_policy: override\n    sticky: true\n    allow_escalation: true\n    default_tier: small",
+            "  risparmio:\n    client_model_policy: override\n    sticky: true\n    allow_escalation: true\n    default_tier: medium",
+        );
+        assert_ne!(
+            yaml,
+            include_str!("../../../router.example.yaml"),
+            "replacement must apply"
+        );
+        e.reload(RouterConfig::from_yaml(&yaml).unwrap()).unwrap();
+        assert_eq!(e.config().profiles["risparmio"].default_tier, "medium");
+
+        // The running conversation keeps its model...
+        f.message_count = 3;
+        assert_eq!(e.decide(&f).model, "claude-haiku-5-5");
+        // ...a new one follows the new config.
+        let mut g = feats("router/risparmio", "ciao");
+        g.session_key = Some("r2".into());
+        assert_eq!(e.decide(&g).model, "claude-sonnet-5-5");
     }
 
     #[test]
