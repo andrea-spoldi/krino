@@ -1,4 +1,5 @@
-import type { AppMode, AppSettings_Serialize as AppSettings, TerminalKind } from "./bindings";
+import { createResource, createSignal, Show } from "solid-js";
+import { type AppMode, type AppSettings_Serialize as AppSettings, commands, type TerminalKind } from "./bindings";
 
 const MODE_HELP: Record<AppMode, string> = {
   observe: "Forward and log only.",
@@ -76,6 +77,15 @@ export default function Settings(props: Props) {
           />
           Start the proxy when the app starts
         </label>
+        <LoginItem />
+        <label class="check">
+          <input
+            type="checkbox"
+            checked={s().confirm_quit}
+            onChange={(e) => props.onChange("confirm_quit", e.currentTarget.checked)}
+          />
+          Ask before quitting if Claude Code used the proxy in the last 30 minutes
+        </label>
         <details class="advanced">
           <summary>Advanced</summary>
           <label>
@@ -110,5 +120,43 @@ export default function Settings(props: Props) {
         </div>
       </form>
     </section>
+  );
+}
+
+/** Applied right away (it is a macOS login item, not an app setting). */
+function LoginItem() {
+  const [enabled, { mutate }] = createResource(() => commands.getLoginItem().catch(() => false));
+  const [error, setError] = createSignal<string | null>(null);
+  const [busy, setBusy] = createSignal(false);
+  return (
+    <label class="check">
+      <input
+        type="checkbox"
+        checked={enabled() ?? false}
+        disabled={busy() || enabled.loading}
+        onChange={async (e) => {
+          const want = e.currentTarget.checked;
+          setBusy(true);
+          setError(null);
+          try {
+            mutate(await commands.setLoginItem(want));
+          } catch (err) {
+            setError(String(err));
+            mutate(!want);
+          } finally {
+            setBusy(false);
+          }
+        }}
+      />
+      <span>
+        Open KrinoLM at login, in the menu bar
+        <span class="hint block">
+          Registers the copy of the app that is running now: install it in Applications first.
+        </span>
+        <Show when={error()}>
+          <span class="error block">{error()}</span>
+        </Show>
+      </span>
+    </label>
   );
 }

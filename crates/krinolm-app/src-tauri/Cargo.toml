@@ -25,3 +25,4 @@ tauri-plugin-dialog = "2"
 specta = { version = "=2.0.0-rc.29", features = ["derive"] }
 tauri-specta = { version = "=2.0.0-rc.30", features = ["derive", "typescript"] }
 specta-typescript = "=0.0.16"
+tauri-plugin-autostart = "2"

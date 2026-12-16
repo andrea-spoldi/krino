@@ -21,3 +21,4 @@
 node_modules/
 /crates/krinolm-app/dist/
 /crates/krinolm-app/src-tauri/gen/
+/dist/

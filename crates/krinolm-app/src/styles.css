@@ -275,3 +275,5 @@ table.tiers td { padding: 4px 8px 4px 0; }
 
 details.advanced { margin: 6px 0 4px; border-top: 1px solid var(--border); padding-top: 10px; }
 details.advanced summary { cursor: pointer; font-weight: 600; font-size: 13px; color: var(--muted); margin-bottom: 8px; }
+
+.block { display: block; }

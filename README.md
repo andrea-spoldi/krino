@@ -241,12 +241,21 @@ with the estimated cost if every request had gone to the model the client asked
 for (same tokens, requested model's prices; `router/*` requests have no model
 to compare against and are excluded).
 
-## Desktop app (in development)
+## Desktop app
 
 Like Ollama's desktop app: it lives in the menu bar, runs the proxy in-process
 and (since Slice 2) launches Claude Code already connected to the proxy.
 Closing the window leaves the app and the proxy running; "Quit KrinoLM" stops
-both.
+both. Clicking the Dock icon brings the window back.
+
+**Start at login and quitting.** In Settings, "Open KrinoLM at login" adds a
+login item (a LaunchAgent in `~/Library/LaunchAgents`) that starts the app in
+the menu bar, window hidden; it takes effect immediately and registers the copy
+of the app that is running, so install it in Applications first. Quitting
+(menu bar, Cmd+Q or the app menu) asks for confirmation when the proxy is
+running in the app and handled requests in the last 30 minutes, because Claude
+Code sessions started through it fail until KrinoLM is open again. The question
+can be turned off in Settings.
 
 Requirements: Rust, Node.js 20+ and, on macOS, the Xcode command line tools.
 
@@ -347,6 +356,30 @@ profile: Claude Code is started with `--model router/<profile>`.
 After changing a command or a type exposed to the frontend, regenerate the
 TypeScript types with `npm run bindings`.
 
+### Release
+
+```bash
+scripts/release-macos.sh            # universal: Apple silicon + Intel
+scripts/release-macos.sh --native   # this Mac's architecture only, faster
+```
+
+The script runs the tests, builds the app (`.app` and `.dmg`) and the `krino`
+CLI, checks the signature, the Apple Events entitlement and the Automation
+prompt text, and writes everything to `dist/<version>/` with `SHA256SUMS`. The
+version comes from `src-tauri/tauri.conf.json`.
+
+The app is **ad-hoc signed**, not with an Apple Developer ID:
+
+- on the Mac that built it, it opens normally;
+- on another Mac, a downloaded `.dmg` is blocked by Gatekeeper. Open it once
+  with right-click → Open, or allow it in System Settings → Privacy & Security
+  ("Open Anyway"), or run `xattr -dr com.apple.quarantine
+  /Applications/KrinoLM.app`;
+- every build has a new signature, so after an update macOS may ask again for
+  the Automation permission (to control the terminal). With a Developer ID the
+  permission would survive updates: set `signingIdentity` in
+  `tauri.conf.json` and the notarization variables, and remove `"-"`.
+
 Status:
 
 | Slice | Contents | Status |
@@ -358,7 +391,7 @@ Status:
 | 4 | YAML rule editor with validation and `replay` preview | ✅ |
 | 5 | Form editor, on the same YAML document | ✅ |
 | 6 | Models and prices, advanced settings | ✅ |
-| 7 | Start at login, quit warning, signed package | |
+| 7 | Start at login, quit warning, signed package | ✅ |
 
 The Claude desktop app does not use `ANTHROPIC_BASE_URL`: it reads the gateway
 from its third-party inference configuration (Developer Mode). So it cannot be
@@ -455,5 +488,6 @@ Notes on the calculation:
 
 ## Next step
 
-Slice 7 of the desktop app: start at login, a warning when quitting with the
-proxy running, signed package.
+The desktop app plan is complete. Open points: validating active routing on
+real Claude Code traffic, a guided setup for the Claude desktop app, and the
+1-hour cache rate in cost estimates.

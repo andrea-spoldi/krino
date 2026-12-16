@@ -6,6 +6,7 @@
 
 mod host;
 mod launcher;
+mod quit;
 mod rules;
 mod settings;
 mod tray;
@@ -397,6 +398,25 @@ async fn launch_claude_code(
     launch(&app, dir, model).await
 }
 
+/// Whether the app opens at login (a LaunchAgent pointing at this copy of the app).
+#[tauri::command]
+fn get_login_item(app: AppHandle) -> Result<bool, String> {
+    use tauri_plugin_autostart::ManagerExt;
+    app.autolaunch().is_enabled().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_login_item(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    use tauri_plugin_autostart::ManagerExt;
+    let al = app.autolaunch();
+    let res = if enabled { al.enable() } else { al.disable() };
+    res.map_err(|e| format!("cannot change the login item: {e}"))?;
+    al.is_enabled().map_err(|e| e.to_string())
+}
+
+/// Argument the login item passes: start in the menu bar, window hidden.
+const HIDDEN_ARG: &str = "--hidden";
+
 pub fn specta_builder() -> tauri_specta::Builder<Wry> {
     tauri_specta::Builder::<Wry>::new().commands(tauri_specta::collect_commands![
         get_status,
@@ -414,7 +434,9 @@ pub fn specta_builder() -> tauri_specta::Builder<Wry> {
         rules::check_config,
         rules::preview_config,
         rules::save_config,
-        rules::bundled_prices
+        rules::bundled_prices,
+        get_login_item,
+        set_login_item
     ])
 }
 
@@ -441,6 +463,10 @@ pub fn run() {
     let builder = specta_builder();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec![HIDDEN_ARG]),
+        ))
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
             builder.mount_events(app)?;
@@ -455,6 +481,10 @@ pub fn run() {
                 config_seen: std::sync::Mutex::new(None),
             });
             tray::create(app.handle(), &recent)?;
+            // At login the app starts in the menu bar only; otherwise show the window.
+            if !std::env::args().any(|a| a == HIDDEN_ARG) {
+                show_main_window(app.handle());
+            }
             watch_config(app.handle().clone());
             if autostart {
                 let handle = app.handle().clone();
@@ -473,8 +503,22 @@ pub fn run() {
                 let _ = window.hide();
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running KrinoLM");
+        .build(tauri::generate_context!())
+        .expect("error while building KrinoLM")
+        .run(|app, event| {
+            // Cmd+Q and the app menu end up here too: route them through the
+            // same confirmation as the tray's "Quit".
+            match event {
+                tauri::RunEvent::ExitRequested { api, .. } if !quit::is_quitting() => {
+                    api.prevent_exit();
+                    quit::request_quit(app);
+                }
+                // Clicking the Dock icon brings the hidden window back.
+                #[cfg(target_os = "macos")]
+                tauri::RunEvent::Reopen { .. } => show_main_window(app),
+                _ => {}
+            }
+        });
 }
 
 #[cfg(test)]

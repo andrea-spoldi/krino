@@ -154,14 +154,7 @@ fn on_menu(app: &AppHandle, id: &str) {
             });
         }
         "open" => crate::show_main_window(&app),
-        "quit" => {
-            tauri::async_runtime::spawn(async move {
-                let state = app.state::<AppState>();
-                let s = state.settings.lock().await.clone();
-                let _ = state.host.stop(&s).await;
-                app.exit(0);
-            });
-        }
+        "quit" => crate::quit::request_quit(&app),
         "launch:pick" => {
             let handle = app.clone();
             app.dialog()

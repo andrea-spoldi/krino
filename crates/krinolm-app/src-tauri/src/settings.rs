@@ -68,6 +68,8 @@ pub struct AppSettings {
     pub max_attempts: u32,
     /// Largest request body the proxy accepts, in MiB.
     pub max_request_mb: u32,
+    /// Ask before quitting while Claude Code sessions are using the proxy.
+    pub confirm_quit: bool,
 }
 
 pub fn krinolm_home() -> PathBuf {
@@ -93,6 +95,7 @@ impl Default for AppSettings {
             launch_model: LaunchModel::DefaultProfile,
             max_attempts: 3,
             max_request_mb: 64,
+            confirm_quit: true,
         }
     }
 }
@@ -171,6 +174,7 @@ mod tests {
         // A settings file written before these fields existed.
         let old: AppSettings = serde_json::from_str(r#"{"mode":"active"}"#).unwrap();
         assert_eq!((old.max_attempts, old.max_request_mb), (3, 64));
+        assert!(old.confirm_quit);
     }
 
     #[test]

@@ -44,6 +44,9 @@ export const commands = {
 	 */
 	saveConfig: (content: string, options?: InvokeOptions) => __TAURI_INVOKE<Notice>("save_config", { content }, options),
 	bundledPrices: (options?: InvokeOptions) => __TAURI_INVOKE<BundledPrice_Serialize[]>("bundled_prices", undefined, options),
+	/** Whether the app opens at login (a LaunchAgent pointing at this copy of the app). */
+	getLoginItem: (options?: InvokeOptions) => __TAURI_INVOKE<boolean>("get_login_item", undefined, options),
+	setLoginItem: (enabled: boolean, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("set_login_item", { enabled }, options),
 };
 
 /** Built-in Tauri events */
@@ -106,6 +109,8 @@ export type AppSettings_Deserialize = {
 	max_attempts?: number,
 	/**  Largest request body the proxy accepts, in MiB. */
 	max_request_mb?: number,
+	/**  Ask before quitting while Claude Code sessions are using the proxy. */
+	confirm_quit?: boolean,
 };
 
 export type AppSettings_Serialize = {
@@ -127,6 +132,8 @@ export type AppSettings_Serialize = {
 	max_attempts: number,
 	/**  Largest request body the proxy accepts, in MiB. */
 	max_request_mb: number,
+	/**  Ask before quitting while Claude Code sessions are using the proxy. */
+	confirm_quit: boolean,
 };
 
 export type Breakdown = {

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Merged by Tauri into the bundle's Info.plist. macOS shows this text in
+       the Automation permission prompt; without it the request is denied. -->
+  <key>NSAppleEventsUsageDescription</key>
+  <string>KrinoLM opens Claude Code in your terminal (Ghostty, Terminal or iTerm2) with the proxy already set.</string>
+</dict>
+</plist>
