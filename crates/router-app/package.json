@@ -11,7 +11,13 @@
     "bindings": "cd src-tauri && cargo test -p router-app export_bindings"
   },
   "dependencies": {
+    "@codemirror/lang-yaml": "^6.1.4",
+    "@codemirror/lint": "^6.9.8",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/theme-one-dark": "^6.1.3",
+    "@codemirror/view": "^6.44.3",
     "@tauri-apps/api": "^2.13.0",
+    "codemirror": "^6.0.2",
     "solid-js": "^1.9.21"
   },
   "devDependencies": {

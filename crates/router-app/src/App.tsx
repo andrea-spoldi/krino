@@ -12,6 +12,7 @@ import Status from "./Status";
 import Settings from "./Settings";
 import Launcher from "./Launcher";
 import Costs from "./Costs";
+import Rules from "./Rules";
 
 const STATE_LABEL: Record<ProxyStatus["state"], string> = {
   running: "Running",
@@ -30,7 +31,8 @@ function errorText(e: unknown): string {
 }
 
 export default function App() {
-  const [page, setPage] = createSignal<"status" | "costs" | "settings">("status");
+  const [page, setPage] = createSignal<"status" | "costs" | "rules" | "settings">("status");
+  const [configVersion, setConfigVersion] = createSignal(0);
   const [liveCount, setLiveCount] = createSignal(0);
   const [status, setStatus] = createSignal<ProxyStatus | null>(null);
   const [settings, setSettings] = createSignal<AppSettings | null>(null);
@@ -63,6 +65,7 @@ export default function App() {
       listen<BackendNotice>("notice", (e) => {
         show({ kind: e.payload.ok ? "ok" : "error", text: e.payload.message });
         refreshProfiles();
+        setConfigVersion((v) => v + 1);
       }),
       listen<AppSettings>("settings-changed", (e) => setSettings(e.payload)),
     ]);
@@ -118,6 +121,9 @@ export default function App() {
           <button class={`tab ${page() === "costs" ? "active" : ""}`} onClick={() => setPage("costs")}>
             Costs
           </button>
+          <button class={`tab ${page() === "rules" ? "active" : ""}`} onClick={() => setPage("rules")}>
+            Rules
+          </button>
           <button class={`tab ${page() === "settings" ? "active" : ""}`} onClick={() => setPage("settings")}>
             Settings
           </button>
@@ -157,6 +163,12 @@ export default function App() {
         </Match>
         <Match when={page() === "costs"}>
           <Costs version={liveCount()} />
+        </Match>
+        <Match when={page() === "rules"}>
+          <Rules
+            externalVersion={configVersion()}
+            onNotice={(ok, text) => show({ kind: ok ? "ok" : "error", text })}
+          />
         </Match>
         <Match when={page() === "settings" && settings()}>
           {(s) => (

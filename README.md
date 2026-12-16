@@ -289,6 +289,26 @@ scelte del router, senza la penalità della ricostruzione del cache (per quella
 c'è `llm-router replay`). Le richieste di modelli senza prezzo vengono
 elencate e non entrano nei costi.
 
+**Regole.** La pagina Rules apre `router.yaml` in un editor YAML (CodeMirror)
+con numeri di riga ed evidenziazione:
+
+- la configurazione viene validata mentre scrivi, con lo stesso codice Rust che
+  usa il proxy; un errore viene segnato sulla riga che lo causa;
+- avvisi per configurazioni valide ma sospette: modelli senza prezzo, o una
+  regola senza condizioni che rende irraggiungibili quelle dopo;
+- quando il testo è valido, un'anteprima rigioca le richieste registrate (24
+  ore, 7 giorni, 30 giorni o tutto) e confronta la configurazione nell'editor
+  con quella su disco e con ciò che è successo davvero: decisioni cambiate,
+  costo stimato nei tre casi, ripartizione per regola, esempi di richieste che
+  cambierebbero;
+- "Save and apply" salva (tenendo una copia in `router.yaml.bak`) e applica la
+  configurazione senza riavviare il proxy. Se il file cambia su disco mentre
+  hai modifiche non salvate, l'app te lo segnala invece di sovrascrivere in
+  silenzio.
+
+Come per `replay`, le regole `last_user_message` si possono rigiocare solo
+sulle richieste registrate con "Log prompt text" attivo.
+
 **Launcher.** Dalla schermata Status o dal menu della barra ("Launch Claude
 Code", con le ultime cartelle usate) l'app apre Claude Code nella cartella
 scelta, nel terminale impostato (Ghostty, Terminal o iTerm2), con
@@ -316,7 +336,7 @@ Stato:
 | 1 | Eventi live dal core, configurazione ricaricabile, schermata Stato | ✅ |
 | 2 | Launcher di Claude Code in Ghostty (o altro terminale) con profilo | ✅ |
 | 3 | Dashboard dei costi | ✅ |
-| 4 | Editor YAML delle regole con validazione e anteprima `replay` | |
+| 4 | Editor YAML delle regole con validazione e anteprima `replay` | ✅ |
 | 5 | Editor a form, sullo stesso documento YAML | |
 | 6 | Modelli e prezzi, impostazioni avanzate | |
 | 7 | Avvio al login, avviso all'uscita, pacchetto firmato | |
@@ -417,5 +437,5 @@ Note sul calcolo:
 
 ## Prossimo step
 
-Slice 4 dell'app desktop: editor YAML delle regole con validazione in tempo
-reale e anteprima `replay` prima di salvare.
+Slice 5 dell'app desktop: editor a form delle regole, sullo stesso documento
+YAML (i commenti restano).

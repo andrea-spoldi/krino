@@ -53,6 +53,19 @@ pub struct ReplayReport {
     /// Replayed decisions vs the model that actually served each request.
     pub estimate: ShadowReport,
     pub examples: Vec<ReplayExample>,
+    /// Every replayed decision, in log order (for comparing two configs).
+    #[serde(skip)]
+    pub decisions: Vec<ReplayedRequest>,
+}
+
+/// One replayed request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplayedRequest {
+    pub ts_ms: i64,
+    pub requested: String,
+    pub actual: String,
+    pub decided: String,
+    pub rule: String,
 }
 
 type Row = (
@@ -147,6 +160,13 @@ pub fn run(
                 reason: d.reason.clone(),
             });
         }
+        rep.decisions.push(ReplayedRequest {
+            ts_ms: ts,
+            requested: f.model.clone().unwrap_or_default(),
+            actual: actual.clone(),
+            decided: d.model.clone(),
+            rule: d.rule.clone(),
+        });
         decided.push((
             ts,
             DecisionRow {
@@ -364,6 +384,8 @@ mod tests {
         let a = rep.estimate.actual_cost_usd.unwrap();
         assert!(s < a, "{s} vs {a}");
         assert!(!rep.examples.is_empty());
+        assert_eq!(rep.decisions.len(), 3);
+        assert_eq!(rep.decisions[0].decided, "claude-haiku-5-5");
         assert!(render(&rep).contains("warning: 1 requests had no logged prompt text"));
     }
 }

@@ -32,6 +32,17 @@ export const commands = {
 	pickFolder: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("pick_folder", undefined, options),
 	/** Opens Claude Code in `dir`, pointed at the proxy. */
 	launchClaudeCode: (dir: string, model: LaunchModel, options?: InvokeOptions) => __TAURI_INVOKE<string>("launch_claude_code", { dir, model }, options),
+	/** The config file as it is on disk (created from the example if missing). */
+	readConfig: (options?: InvokeOptions) => __TAURI_INVOKE<ConfigFile>("read_config", undefined, options),
+	/** Validates YAML text with the same code the proxy uses. */
+	checkConfig: (content: string, options?: InvokeOptions) => __TAURI_INVOKE<ConfigCheck_Serialize>("check_config", { content }, options),
+	/** Replays the log with the edited config and with the config on disk. */
+	previewConfig: (content: string, range: CostRange, options?: InvokeOptions) => __TAURI_INVOKE<ConfigPreview_Serialize>("preview_config", { content, range }, options),
+	/**
+	 * Validates, keeps a `.bak` of the previous file, writes atomically and
+	 * applies the new config without restarting the proxy.
+	 */
+	saveConfig: (content: string, options?: InvokeOptions) => __TAURI_INVOKE<Notice>("save_config", { content }, options),
 };
 
 /** Built-in Tauri events */
@@ -126,10 +137,107 @@ export type Bucket = {
 	requested_cost_usd: number | null,
 };
 
+/**  A request whose decision changes with the edited config. */
+export type ChangedDecision = ChangedDecision_Serialize | ChangedDecision_Deserialize;
+
+/**  A request whose decision changes with the edited config. */
+export type ChangedDecision_Deserialize = {
+	ts_ms: number | null,
+	requested: string,
+	actual: string,
+	/**  Decision under the config on disk (None if that config is invalid). */
+	current?: string | null,
+	edited: string,
+	rule: string,
+};
+
+/**  A request whose decision changes with the edited config. */
+export type ChangedDecision_Serialize = {
+	ts_ms: number | null,
+	requested: string,
+	actual: string,
+	/**  Decision under the config on disk (None if that config is invalid). */
+	current: string | null,
+	edited: string,
+	rule: string,
+};
+
+export type ConfigCheck = ConfigCheck_Serialize | ConfigCheck_Deserialize;
+
+export type ConfigCheck_Deserialize = {
+	ok: boolean,
+	message?: string | null,
+	/**  1-based line of the problem, when known. */
+	line?: number | null,
+	column?: number | null,
+	warnings: string[],
+	profiles: string[],
+};
+
+export type ConfigCheck_Serialize = {
+	ok: boolean,
+	message: string | null,
+	/**  1-based line of the problem, when known. */
+	line: number | null,
+	column: number | null,
+	warnings: string[],
+	profiles: string[],
+};
+
+export type ConfigFile = {
+	path: string,
+	content: string,
+};
+
+export type ConfigPreview = ConfigPreview_Serialize | ConfigPreview_Deserialize;
+
+export type ConfigPreview_Deserialize = {
+	requests: number,
+	/**  Edited config picks a model other than the one that served the request. */
+	changed_vs_actual: number,
+	/**  Edited config decides differently from the config on disk. */
+	changed_vs_current: number,
+	session_switches: number,
+	priced_requests: number,
+	actual_cost_usd?: number | null,
+	edited_cost_usd?: number | null,
+	current_cost_usd?: number | null,
+	/**  Requests whose prompt text was not logged: keyword rules could not match them. */
+	missing_user_text: number,
+	system_rules_unevaluable: number,
+	by_rule: CountRow[],
+	routes: RouteRow[],
+	changes: ChangedDecision_Deserialize[],
+};
+
+export type ConfigPreview_Serialize = {
+	requests: number,
+	/**  Edited config picks a model other than the one that served the request. */
+	changed_vs_actual: number,
+	/**  Edited config decides differently from the config on disk. */
+	changed_vs_current: number,
+	session_switches: number,
+	priced_requests: number,
+	actual_cost_usd: number | null,
+	edited_cost_usd: number | null,
+	current_cost_usd: number | null,
+	/**  Requests whose prompt text was not logged: keyword rules could not match them. */
+	missing_user_text: number,
+	system_rules_unevaluable: number,
+	by_rule: CountRow[],
+	routes: RouteRow[],
+	changes: ChangedDecision_Serialize[],
+};
+
 /**  Time window for the cost dashboard. */
 export type CostRange = "day" | "week" | "month" | 
 /**  Since the first request in the log. */
 "all";
+
+export type CountRow = {
+	key: string,
+	count: number,
+};
 
 export type Dashboard = {
 	since_ms: number | null,
@@ -261,6 +369,12 @@ export type RequestEvent_Serialize = {
 	cost_usd: number | null,
 	/**  Estimated cost had the requested model served it (same tokens). */
 	requested_cost_usd: number | null,
+};
+
+export type RouteRow = {
+	actual: string,
+	decided: string,
+	count: number,
 };
 
 /**  Terminal used to launch Claude Code. */

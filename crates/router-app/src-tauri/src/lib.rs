@@ -6,6 +6,7 @@
 
 mod host;
 mod launcher;
+mod rules;
 mod settings;
 mod tray;
 
@@ -24,6 +25,18 @@ pub struct AppState {
     host: ProxyHost,
     settings: Mutex<AppSettings>,
     settings_path: PathBuf,
+    /// Last router config (path, mtime) the app has applied, shared by the
+    /// file watcher and the rule editor so a save is not reloaded twice.
+    config_seen: std::sync::Mutex<Option<(String, Option<std::time::SystemTime>)>>,
+}
+
+fn config_mtime(path: &str) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// Records the current mtime of the config as already applied.
+pub(crate) fn mark_config_seen(state: &AppState, path: &str) {
+    *state.config_seen.lock().expect("config lock") = Some((path.to_string(), config_mtime(path)));
 }
 
 const STATUS_EVENT: &str = "proxy-status";
@@ -93,19 +106,19 @@ pub(crate) async fn start_and_forward(app: &AppHandle, s: &AppSettings) -> Proxy
 /// two seconds), so edits made in any editor apply without a restart.
 fn watch_config(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
-        let mut last: Option<(String, Option<std::time::SystemTime>)> = None;
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             let state = app.state::<AppState>();
             let s = state.settings.lock().await.clone();
-            let mtime = std::fs::metadata(&s.config_path)
-                .and_then(|m| m.modified())
-                .ok();
-            let current = (s.config_path.clone(), mtime);
-            let changed =
-                matches!(&last, Some((path, old)) if *path == current.0 && *old != current.1);
-            last = Some(current);
-            if changed && mtime.is_some() {
+            let current = (s.config_path.clone(), config_mtime(&s.config_path));
+            let changed = {
+                let mut seen = state.config_seen.lock().expect("config lock");
+                let changed =
+                    matches!(&*seen, Some((path, old)) if *path == current.0 && *old != current.1);
+                *seen = Some(current.clone());
+                changed
+            };
+            if changed && current.1.is_some() {
                 let (ok, message) = match state.host.reload(&s).await {
                     Ok(m) => (true, m),
                     Err(m) => (false, m),
@@ -281,6 +294,28 @@ pub enum CostRange {
     All,
 }
 
+/// `(since, now)` in ms for a range; `All` starts at the first logged request.
+pub(crate) fn range_bounds(
+    conn: &router_core::rusqlite::Connection,
+    range: CostRange,
+) -> Result<(i64, i64), String> {
+    use router_core::dashboard::{first_request_ms, DAY_MS};
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_millis() as i64;
+    let since = match range {
+        CostRange::Day => now - DAY_MS,
+        CostRange::Week => now - 7 * DAY_MS,
+        CostRange::Month => now - 30 * DAY_MS,
+        CostRange::All => first_request_ms(conn)
+            .map_err(|e| format!("{e:#}"))?
+            .unwrap_or(now - DAY_MS)
+            .min(now - DAY_MS),
+    };
+    Ok((since, now))
+}
+
 /// Costs, a time series and breakdowns for the selected window.
 /// `tz_offset_min`: minutes east of UTC, to align buckets to local time.
 #[tauri::command]
@@ -289,24 +324,12 @@ async fn cost_dashboard(
     range: CostRange,
     tz_offset_min: i32,
 ) -> Result<router_core::dashboard::Dashboard, String> {
-    use router_core::dashboard::{bucket_for, build, first_request_ms, DAY_MS};
+    use router_core::dashboard::{bucket_for, build};
     let s = state.settings.lock().await.clone();
     let pricing = state.host.pricing();
     tauri::async_runtime::spawn_blocking(move || {
         let conn = router_core::Store::open(Path::new(&s.db_path)).map_err(|e| format!("{e:#}"))?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| e.to_string())?
-            .as_millis() as i64;
-        let since = match range {
-            CostRange::Day => now - DAY_MS,
-            CostRange::Week => now - 7 * DAY_MS,
-            CostRange::Month => now - 30 * DAY_MS,
-            CostRange::All => first_request_ms(&conn)
-                .map_err(|e| format!("{e:#}"))?
-                .unwrap_or(now - DAY_MS)
-                .min(now - DAY_MS),
-        };
+        let (since, now) = range_bounds(&conn, range)?;
         let until = now + 1;
         build(
             &conn,
@@ -384,7 +407,11 @@ pub fn specta_builder() -> tauri_specta::Builder<Wry> {
         reload_config,
         list_profiles,
         pick_folder,
-        launch_claude_code
+        launch_claude_code,
+        rules::read_config,
+        rules::check_config,
+        rules::preview_config,
+        rules::save_config
     ])
 }
 
@@ -422,6 +449,7 @@ pub fn run() {
                 host: ProxyHost::default(),
                 settings: Mutex::new(settings),
                 settings_path,
+                config_seen: std::sync::Mutex::new(None),
             });
             tray::create(app.handle(), &recent)?;
             watch_config(app.handle().clone());

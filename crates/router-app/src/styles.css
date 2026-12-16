@@ -192,3 +192,16 @@ select:disabled { opacity: 0.6; }
 .bar { display: block; height: 100%; border-radius: 0 4px 4px 0; }
 .bar.series-1 { background: var(--series-1); }
 .bar-value { font-variant-numeric: tabular-nums; white-space: nowrap; text-align: right; }
+
+.yaml-editor { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; margin-top: 10px; }
+.yaml-editor .cm-editor { height: 440px; font-size: 12.5px; }
+.yaml-editor .cm-editor.cm-focused { outline: none; }
+.yaml-editor .cm-scroller { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.check-line { margin-top: 8px; font-size: 12.5px; }
+.check-line .ok { color: var(--ok); }
+.warnings { margin: 6px 0 0; padding-left: 18px; color: var(--warn); font-size: 12.5px; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+h3 { font-size: 13px; margin: 14px 0 6px; }
+.stats.inner { margin: 4px 0 10px; }
+.stats.inner .stat { background: var(--bg); }
+.small-value { font-size: 15px !important; }

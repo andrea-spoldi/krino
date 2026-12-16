@@ -238,7 +238,99 @@ fn compile(pattern: &Option<String>, rule: &str, field: &str) -> Result<Option<R
         .transpose()
 }
 
+/// A config problem with its position in the YAML, when known.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConfigError {
+    pub message: String,
+    /// 1-based line.
+    pub line: Option<u32>,
+    pub column: Option<u32>,
+}
+
+/// Finds the line of a semantic error by looking for the names it quotes
+/// (most specific last), e.g. "rule 'debug': unknown tier 'huge'" -> 'huge'.
+fn locate(raw: &str, message: &str) -> Option<u32> {
+    let quoted: Vec<&str> = message
+        .split('\'')
+        .skip(1)
+        .step_by(2)
+        .filter(|q| !q.is_empty())
+        .collect();
+    for token in quoted.iter().rev() {
+        let found = raw.lines().position(|l| {
+            let code = l.split('#').next().unwrap_or("");
+            code.split(|c: char| !(c.is_alphanumeric() || "-_./".contains(c)))
+                .any(|w| w == *token)
+        });
+        if let Some(i) = found {
+            return Some(i as u32 + 1);
+        }
+    }
+    None
+}
+
 impl RouterConfig {
+    /// Parses and validates, reporting where the problem is. Used by editors.
+    pub fn check(raw: &str) -> std::result::Result<Self, ConfigError> {
+        let cfg: RouterConfig = serde_yaml::from_str(raw).map_err(|e| ConfigError {
+            message: e.to_string(),
+            line: e.location().map(|l| l.line() as u32),
+            column: e.location().map(|l| l.column() as u32),
+        })?;
+        cfg.validate().map_err(|e| {
+            let message = format!("{e:#}");
+            ConfigError {
+                line: locate(raw, &message),
+                column: None,
+                message,
+            }
+        })?;
+        Ok(cfg)
+    }
+
+    /// Things that are valid but probably not intended.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut w = Vec::new();
+        let unpriced: Vec<&str> = self
+            .models
+            .iter()
+            .filter(|(_, m)| m.price.is_none())
+            .map(|(n, _)| n.as_str())
+            .collect();
+        if !unpriced.is_empty() {
+            w.push(format!(
+                "no price for {}: costs for these models are not estimated",
+                unpriced.join(", ")
+            ));
+        }
+        for (pname, p) in &self.profiles {
+            let n = p.rules.len();
+            for (i, r) in p.rules.iter().enumerate() {
+                let c = &r.when;
+                let catch_all = c.context_tokens.is_none()
+                    && c.max_tokens.is_none()
+                    && c.message_count.is_none()
+                    && c.user_turns.is_none()
+                    && c.tool_count.is_none()
+                    && c.tools.is_none()
+                    && c.thinking.is_none()
+                    && c.images.is_none()
+                    && c.in_tool_loop.is_none()
+                    && c.requested_model.is_none()
+                    && c.last_user_message.is_none()
+                    && c.system_prompt.is_none();
+                if catch_all && i + 1 < n {
+                    w.push(format!(
+                        "profile '{pname}': rule '{}' matches every request, so the {} rule(s) after it never run",
+                        r.name,
+                        n - i - 1
+                    ));
+                }
+            }
+        }
+        w
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("reading router config {}", path.display()))?;
@@ -352,6 +444,41 @@ mod tests {
         let cfg = RouterConfig::from_yaml(EXAMPLE).expect("example config must load");
         assert!(cfg.profiles.contains_key(&cfg.default_profile));
         assert_eq!(cfg.rank_of("claude-sonnet-5"), Some(2), "family fallback");
+    }
+
+    #[test]
+    fn check_reports_positions_and_warnings() {
+        let syntax = "default_profile: p\nmodels: [\n";
+        let e = RouterConfig::check(syntax).unwrap_err();
+        assert!(e.line.is_some(), "{e:?}");
+
+        let semantic = r#"
+default_profile: p
+models: { m: { rank: 1, context_window: 1000, max_output: 100 } }
+tiers: { small: { model: m } }
+profiles:
+  p:
+    default_tier: small
+    rules:
+      - { name: r, when: {}, tier: huge }
+"#;
+        let e = RouterConfig::check(semantic).unwrap_err();
+        assert!(e.message.contains("unknown tier 'huge'"));
+        assert_eq!(e.line, Some(9), "points at the rule using the unknown tier");
+
+        let catch_all = semantic.replace(
+            "tier: huge }",
+            "tier: small }\n      - { name: never, when: { tools: true }, tier: small }",
+        );
+        let cfg = RouterConfig::check(&catch_all).unwrap();
+        let w = cfg.warnings();
+        assert!(
+            w.iter()
+                .any(|w| w.contains("rule 'r' matches every request")),
+            "{w:?}"
+        );
+        assert!(w.iter().any(|w| w.contains("no price for m")), "{w:?}");
+        assert!(RouterConfig::check(EXAMPLE).unwrap().warnings().is_empty());
     }
 
     #[test]

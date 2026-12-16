@@ -22,3 +22,6 @@ pub mod usage;
 pub use config::ProxyConfig;
 pub use proxy::{build_router, AppState};
 pub use store::{LogRecord, Store, StoreHandle};
+
+/// Re-exported so dependents can name the connection type without their own dependency.
+pub use rusqlite;
