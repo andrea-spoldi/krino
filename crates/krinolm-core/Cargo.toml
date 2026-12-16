@@ -1,0 +1,30 @@
+[package]
+name = "krinolm-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+bytes.workspace = true
+futures.workspace = true
+hex.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde_yaml.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+# Optional: derives TypeScript types for the desktop app (no Tauri dependency).
+specta = { version = "=2.0.0-rc.29", features = ["derive"], optional = true }
+
+[features]
+specta = ["dep:specta"]
+
+[dev-dependencies]
+http-body-util.workspace = true

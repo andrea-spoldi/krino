@@ -1,4 +1,6 @@
-# llm-router
+# KrinoLM
+
+*The right model for every task.*
 
 Router locale tra IDE/agent e LLM che sceglie il modello in base al task.
 MVP: solo Anthropic, routing tra i modelli Claude.
@@ -16,10 +18,10 @@ MVP: solo Anthropic, routing tra i modelli Claude.
 
 ```
 crates/
-  router-core/   libreria: proxy, feature extraction, parser usage SSE,
+  krinolm-core/   libreria: proxy, feature extraction, parser usage SSE,
                  config e motore di regole, adattamento richieste, store, report
-  router-cli/    binario `llm-router` (serve, report, replay, check-config, explain)
-  router-app/    app desktop Tauri 2 + SolidJS (frontend qui, Rust in src-tauri/)
+  krinolm-cli/    binario `krino` (serve, report, replay, check-config, explain)
+  krinolm-app/    app desktop Tauri 2 + SolidJS (frontend qui, Rust in src-tauri/)
 ```
 
 ## Build
@@ -33,14 +35,14 @@ cargo test
 
 ```bash
 # 1. avvia il proxy (solo loopback; --allow-remote per forzare)
-./target/release/llm-router serve --db ~/.llm-router/log.db
+./target/release/krino serve --db ~/.krinolm/log.db
 
 # 2. in un altro terminale, punta Claude Code al proxy
 export ANTHROPIC_BASE_URL=http://127.0.0.1:8787
 claude
 
 # 3. dopo qualche giorno di uso reale
-./target/release/llm-router report --db ~/.llm-router/log.db --since-hours 168 \
+./target/release/krino report --db ~/.krinolm/log.db --since-hours 168 \
     --pricing pricing.example.json
 ```
 
@@ -48,14 +50,14 @@ Opzioni di `serve` (anche come variabili d'ambiente):
 
 | flag | env | default |
 |---|---|---|
-| `--listen` | `LLM_ROUTER_LISTEN` | `127.0.0.1:8787` |
-| `--upstream` | `LLM_ROUTER_UPSTREAM` | `https://api.anthropic.com` |
-| `--db` | `LLM_ROUTER_DB` | `llm-router.db` |
-| `--log-prompts` | `LLM_ROUTER_LOG_PROMPTS` | off |
-| `--mode` | `LLM_ROUTER_MODE` | `observe` (oppure `shadow`, `active`) |
-| `--config` | `LLM_ROUTER_CONFIG` | nessuno (obbligatorio con `shadow`) |
+| `--listen` | `KRINOLM_LISTEN` | `127.0.0.1:8787` |
+| `--upstream` | `KRINOLM_UPSTREAM` | `https://api.anthropic.com` |
+| `--db` | `KRINOLM_DB` | `krinolm.db` |
+| `--log-prompts` | `KRINOLM_LOG_PROMPTS` | off |
+| `--mode` | `KRINOLM_MODE` | `observe` (oppure `shadow`, `active`) |
+| `--config` | `KRINOLM_CONFIG` | nessuno (obbligatorio con `shadow`) |
 
-Log più dettagliati: `RUST_LOG=router_core=debug`.
+Log più dettagliati: `RUST_LOG=krinolm_core=debug`.
 
 Ogni richiesta produce una riga di log, ad esempio:
 
@@ -69,11 +71,11 @@ POST /v1/messages 200 model=claude-opus-5-5 shadow=claude-haiku-5-5 [domande-sem
 
 ```bash
 cp router.example.yaml router.yaml          # poi adattalo, prezzi inclusi
-./target/release/llm-router check-config --config router.yaml
-./target/release/llm-router serve --mode shadow --config router.yaml --db ~/.llm-router/log.db
+./target/release/krino check-config --config router.yaml
+./target/release/krino serve --mode shadow --config router.yaml --db ~/.krinolm/log.db
 
 # dopo qualche giorno
-./target/release/llm-router report --db ~/.llm-router/log.db --config router.yaml
+./target/release/krino report --db ~/.krinolm/log.db --config router.yaml
 ```
 
 Il database dello Step 1 viene migrato automaticamente (nuove colonne
@@ -137,7 +139,7 @@ recupera dal database il modello di ogni conversazione recente.
 ### Provare le regole
 
 ```bash
-./target/release/llm-router explain --config router.yaml richiesta.json
+./target/release/krino explain --config router.yaml richiesta.json
 ```
 
 Stampa la decisione, il motivo e le feature estratte per un body
@@ -146,7 +148,7 @@ Stampa la decisione, il motivo e le feature estratte per un body
 ### Rigiocare una configurazione sui log (`replay`)
 
 ```bash
-./target/release/llm-router replay --db ~/.llm-router/log.db --config router.yaml \
+./target/release/krino replay --db ~/.krinolm/log.db --config router.yaml \
     --pricing pricing.example.json --since-hours 168
 ```
 
@@ -190,8 +192,8 @@ da quanto produce e da quante iterazioni servono.
 ## Step 3: routing attivo
 
 ```bash
-./target/release/llm-router check-config --config router.yaml
-./target/release/llm-router serve --mode active --config router.yaml --db ~/.llm-router/log.db
+./target/release/krino check-config --config router.yaml
+./target/release/krino serve --mode active --config router.yaml --db ~/.krinolm/log.db
 ```
 
 Claude Code continua a chiedere i suoi modelli e il router decide in base al
@@ -233,7 +235,7 @@ stesso ordine. Ogni modifica è registrata nella colonna `adaptations`.
 - Al massimo 3 tentativi per richiesta, e solo prima che il client abbia
   ricevuto qualcosa. Un errore che arriva dentro uno stream già iniziato
   (per esempio `overloaded_error` a metà risposta) non può essere ritentato.
-- Gli header `x-llm-router-model` e `x-llm-router-request-id` nella risposta
+- Gli header `x-krinolm-model` e `x-krinolm-request-id` nella risposta
   dicono quale modello ha risposto e quale riga del database corrisponde.
 
 ### Report
@@ -248,23 +250,23 @@ chiesto dal client (stessi token, prezzi del modello chiesto; le richieste
 
 Come l'app desktop di Ollama: vive nella barra dei menu, fa girare il proxy al
 suo interno e (dallo Slice 2) lancia Claude Code già collegato al proxy.
-Chiudere la finestra lascia app e proxy attivi; "Quit llm-router" ferma
+Chiudere la finestra lascia app e proxy attivi; "Quit KrinoLM" ferma
 entrambi.
 
 Requisiti: Rust, Node.js 20+ e, su macOS, gli strumenti da riga di comando di
 Xcode.
 
 ```bash
-cd crates/router-app
+cd crates/krinolm-app
 npm install
 npm run tauri dev      # sviluppo, con ricarica del frontend
 npm run tauri build    # pacchetto .app / .dmg
 ```
 
-Al primo avvio l'app crea `~/.llm-router/router.yaml` dall'esempio, se non
-esiste, e usa `~/.llm-router/log.db` come database (modificabili nelle
+Al primo avvio l'app crea `~/.krinolm/router.yaml` dall'esempio, se non
+esiste, e usa `~/.krinolm/log.db` come database (modificabili nelle
 impostazioni). Le impostazioni dell'app stanno in `settings.json` nella
-cartella di configurazione dell'app. Se sulla porta c'è già un `llm-router
+cartella di configurazione dell'app. Se sulla porta c'è già un `krino
 serve`, l'app lo mostra come "External" e lo usa senza avviarne un secondo.
 
 La schermata **Status** mostra le richieste in tempo reale: modello chiesto e
@@ -286,7 +288,7 @@ due giorni, poi giornaliero) del costo reale contro quello sui modelli chiesti,
 con vista a tabella; la ripartizione per modello, per regola e per percorso
 "chiesto → servito". In modalità ombra stima anche quanto sarebbero costate le
 scelte del router, senza la penalità della ricostruzione del cache (per quella
-c'è `llm-router replay`). Le richieste di modelli senza prezzo vengono
+c'è `krino replay`). Le richieste di modelli senza prezzo vengono
 elencate e non entrano nei costi.
 
 **Regole.** La pagina Rules ha due viste sullo stesso file, Form e YAML, e si

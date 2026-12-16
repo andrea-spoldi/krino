@@ -1,4 +1,4 @@
-# llm-router configuration (shadow and active routing).
+# KrinoLM configuration (shadow and active routing).
 # Copy to router.yaml and adjust.
 # Limits and prices from Anthropic's docs as of 2026-12-15:
 #   https://platform.claude.com/docs/en/about-claude/pricing

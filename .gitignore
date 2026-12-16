@@ -17,7 +17,7 @@
 *.swp
 *~
 
-# Desktop app (crates/router-app)
+# Desktop app (crates/krinolm-app)
 node_modules/
-/crates/router-app/dist/
-/crates/router-app/src-tauri/gen/
+/crates/krinolm-app/dist/
+/crates/krinolm-app/src-tauri/gen/
