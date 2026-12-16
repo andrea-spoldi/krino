@@ -183,7 +183,8 @@ impl ProxyHost {
             db_path: s.db_path.clone().into(),
             log_prompts: s.log_prompts,
             mode: s.mode.into(),
-            ..Default::default()
+            max_attempts: s.max_attempts,
+            max_request_bytes: s.max_request_mb as usize * 1024 * 1024,
         };
         // In observe mode the config is only used for prices, so a broken
         // file must not stop the proxy.

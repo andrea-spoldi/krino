@@ -43,6 +43,7 @@ export const commands = {
 	 * applies the new config without restarting the proxy.
 	 */
 	saveConfig: (content: string, options?: InvokeOptions) => __TAURI_INVOKE<Notice>("save_config", { content }, options),
+	bundledPrices: (options?: InvokeOptions) => __TAURI_INVOKE<BundledPrice_Serialize[]>("bundled_prices", undefined, options),
 };
 
 /** Built-in Tauri events */
@@ -101,6 +102,10 @@ export type AppSettings_Deserialize = {
 	recent_dirs?: string[],
 	/**  Model choice used by the launcher (and the tray menu). */
 	launch_model?: LaunchModel,
+	/**  Upstream attempts per request in active mode (original + fallbacks). */
+	max_attempts?: number,
+	/**  Largest request body the proxy accepts, in MiB. */
+	max_request_mb?: number,
 };
 
 export type AppSettings_Serialize = {
@@ -118,6 +123,10 @@ export type AppSettings_Serialize = {
 	recent_dirs: string[],
 	/**  Model choice used by the launcher (and the tray menu). */
 	launch_model: LaunchModel,
+	/**  Upstream attempts per request in active mode (original + fallbacks). */
+	max_attempts: number,
+	/**  Largest request body the proxy accepts, in MiB. */
+	max_request_mb: number,
 };
 
 export type Breakdown = {
@@ -135,6 +144,42 @@ export type Bucket = {
 	/**  Compared requests only (see `Totals`). */
 	compared_cost_usd: number | null,
 	requested_cost_usd: number | null,
+};
+
+/**
+ *  A price from the bundled price list (used for models without a `price`
+ *  in router.yaml).
+ */
+export type BundledPrice = BundledPrice_Serialize | BundledPrice_Deserialize;
+
+/**
+ *  A price from the bundled price list (used for models without a `price`
+ *  in router.yaml).
+ */
+export type BundledPrice_Deserialize = {
+	/**  Model-name prefix; the longest match wins. */
+	prefix: string,
+	input: number | null,
+	output: number | null,
+	cache_write: number | null,
+	cache_read: number | null,
+	/**  Long-context band: (above_tokens, input, output, cache_write, cache_read). */
+	long_context?: LongContextBand | null,
+};
+
+/**
+ *  A price from the bundled price list (used for models without a `price`
+ *  in router.yaml).
+ */
+export type BundledPrice_Serialize = {
+	/**  Model-name prefix; the longest match wins. */
+	prefix: string,
+	input: number | null,
+	output: number | null,
+	cache_write: number | null,
+	cache_read: number | null,
+	/**  Long-context band: (above_tokens, input, output, cache_write, cache_read). */
+	long_context: LongContextBand | null,
 };
 
 /**  A request whose decision changes with the edited config. */
@@ -267,6 +312,14 @@ export type LaunchModel =
  *  default profile to it.
  */
 { kind: "client_model" };
+
+export type LongContextBand = {
+	above_tokens: number,
+	input: number | null,
+	output: number | null,
+	cache_write: number | null,
+	cache_read: number | null,
+};
 
 /**  A message for the UI (config reloads, launcher outcomes). */
 export type Notice = {

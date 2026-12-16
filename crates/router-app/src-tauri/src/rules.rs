@@ -343,3 +343,48 @@ mod tests {
         )
     }
 }
+
+/// A price from the bundled price list (used for models without a `price`
+/// in router.yaml).
+#[derive(Debug, Clone, Serialize, Type)]
+pub struct BundledPrice {
+    /// Model-name prefix; the longest match wins.
+    pub prefix: String,
+    pub input: f64,
+    pub output: f64,
+    pub cache_write: f64,
+    pub cache_read: f64,
+    /// Long-context band: (above_tokens, input, output, cache_write, cache_read).
+    pub long_context: Option<LongContextBand>,
+}
+
+#[derive(Debug, Clone, Serialize, Type)]
+pub struct LongContextBand {
+    pub above_tokens: u32,
+    pub input: f64,
+    pub output: f64,
+    pub cache_write: f64,
+    pub cache_read: f64,
+}
+
+#[tauri::command]
+pub fn bundled_prices() -> Vec<BundledPrice> {
+    build_pricing(None)
+        .models
+        .into_iter()
+        .map(|(prefix, p)| BundledPrice {
+            prefix,
+            input: p.input,
+            output: p.output,
+            cache_write: p.cache_write,
+            cache_read: p.cache_read,
+            long_context: p.long_context.map(|l| LongContextBand {
+                above_tokens: u32::try_from(l.above_tokens).unwrap_or(u32::MAX),
+                input: l.input,
+                output: l.output,
+                cache_write: l.cache_write,
+                cache_read: l.cache_read,
+            }),
+        })
+        .collect()
+}

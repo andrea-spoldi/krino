@@ -38,9 +38,28 @@ export type Profile = {
   rules?: Rule[];
 };
 export type Tier = { model?: string; effort?: string };
+export type PriceSpec = {
+  input?: number;
+  output?: number;
+  cache_write?: number;
+  cache_read?: number;
+  long_context?: { above_tokens?: number; input?: number; output?: number; cache_write?: number; cache_read?: number };
+};
+export type ModelSpec = {
+  rank?: number;
+  context_window?: number;
+  max_output?: number;
+  thinking?: boolean;
+  thinking_modes?: string[];
+  forced_tool_choice?: boolean;
+  sampling_params?: boolean;
+  fallback_to?: string[];
+  price?: PriceSpec;
+};
 export type ConfigView = {
   default_profile?: string;
-  models: Record<string, unknown>;
+  models: Record<string, ModelSpec>;
+  families?: Record<string, number>;
   tiers: Record<string, Tier>;
   profiles: Record<string, Profile>;
   session?: { ttl_minutes?: number };
@@ -227,6 +246,73 @@ export function renameTier(doc: Document, from: string, to: string) {
   return true;
 }
 
+/** Renames a model, following tier models and every fallback_to list. */
+export function renameModel(doc: Document, from: string, to: string) {
+  if (!renameKey(doc, "models", from, to)) return false;
+  for (const section of ["tiers", "models"] as const) {
+    const map = doc.get(section, true);
+    if (!isMap(map)) continue;
+    for (const pair of map.items) {
+      const name = pair.key instanceof Scalar ? String(pair.key.value) : String(pair.key);
+      if (section === "tiers" && doc.getIn(["tiers", name, "model"]) === from) setValue(doc, ["tiers", name, "model"], to);
+      if (section === "models") {
+        const list = doc.getIn(["models", name, "fallback_to"], true);
+        if (isSeq(list))
+          list.items.forEach((item, i) => {
+            if ((item instanceof Scalar ? item.value : item) === from) setValue(doc, ["models", name, "fallback_to", i], to);
+          });
+      }
+    }
+  }
+  return true;
+}
+
+/** Replaces a flow list (fallback_to, thinking_modes); an empty list removes the key. */
+export function setList(doc: Document, path: Path, items: string[]) {
+  if (items.length === 0) {
+    if (doc.hasIn(path)) doc.deleteIn(path);
+    return;
+  }
+  const seq = doc.createNode(items) as YAMLSeq;
+  seq.flow = true;
+  doc.setIn(path, seq);
+}
+
+/** Sets a price field, creating `price` (flow) or `long_context` as needed. */
+export function setPrice(doc: Document, model: string, key: string, value: number | undefined, longContext = false) {
+  const pricePath = ["models", model, "price"];
+  const path = longContext ? [...pricePath, "long_context", key] : [...pricePath, key];
+  if (value === undefined) {
+    setValue(doc, path, undefined);
+    // An empty map would not be a valid price: drop it.
+    for (const p of [[...pricePath, "long_context"], pricePath]) {
+      const node = doc.getIn(p, true);
+      if (isMap(node) && node.items.length === 0) doc.deleteIn(p);
+    }
+    return;
+  }
+  if (!doc.hasIn(pricePath)) {
+    const node = doc.createNode({}) as YAMLMap;
+    node.flow = true;
+    doc.setIn(pricePath, node);
+  }
+  if (longContext && !doc.hasIn([...pricePath, "long_context"])) {
+    const node = doc.createNode({}) as YAMLMap;
+    node.flow = true;
+    doc.setIn([...pricePath, "long_context"], node);
+  }
+  setValue(doc, path, value);
+}
+
+/** Tiers and fallback chains that point at a model (to warn before deleting it). */
+export function modelUsers(view: ConfigView, model: string): string[] {
+  const out: string[] = [];
+  for (const [name, t] of Object.entries(view.tiers)) if (t?.model === model) out.push(`tier ${name}`);
+  for (const [name, m] of Object.entries(view.models))
+    if (name !== model && (m?.fallback_to ?? []).includes(model)) out.push(`fallback of ${name}`);
+  return out;
+}
+
 /** Profiles and rules that point at a tier (to warn before deleting it). */
 export function tierUsers(view: ConfigView, tier: string): string[] {
   const out: string[] = [];
@@ -268,3 +354,17 @@ export const POLICIES: { value: Policy; label: string; hint: string }[] = [
 ];
 
 export const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+
+export const THINKING_MODES: { value: string; hint: string }[] = [
+  { value: "adaptive", hint: "thinking.type: adaptive" },
+  { value: "enabled", hint: "thinking.type: enabled (manual budget)" },
+  { value: "disabled", hint: "thinking.type: disabled" },
+  { value: "between_tools", hint: "thinking.type: between_tools" },
+];
+
+export const PRICE_FIELDS: { key: "input" | "output" | "cache_write" | "cache_read"; label: string }[] = [
+  { key: "input", label: "Input" },
+  { key: "output", label: "Output" },
+  { key: "cache_write", label: "Cache write" },
+  { key: "cache_read", label: "Cache read" },
+];

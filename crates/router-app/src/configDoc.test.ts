@@ -7,7 +7,10 @@ import {
   move,
   parse,
   removeAt,
+  renameModel,
   renameProfile,
+  setList,
+  setPrice,
   renameTier,
   setBound,
   setValue,
@@ -78,6 +81,28 @@ describe("edit", () => {
   it("adds a tier in flow style", () => {
     const out = edit(example, (d) => addEntry(d, "tiers", "tiny", { model: "claude-haiku-5-5", effort: "low" }, true));
     expect(out).toContain("  tiny: { model: claude-haiku-5-5, effort: low }");
+  });
+});
+
+describe("models", () => {
+  it("renames a model, following tiers and fallback chains", () => {
+    const out = edit(example, (d) => renameModel(d, "claude-sonnet-5-5", "claude-sonnet-x"));
+    const v = parse(out);
+    if (!v.ok) throw new Error("parse failed");
+    expect(v.view.tiers.medium.model).toBe("claude-sonnet-x");
+    expect(v.view.models["claude-haiku-5-5"].fallback_to).toEqual(["claude-sonnet-x"]);
+    expect(v.view.models["claude-opus-5-5"].fallback_to).toEqual(["claude-sonnet-x"]);
+    expect(out).toContain("  medium: { model: claude-sonnet-x }");
+  });
+
+  it("edits prices in flow style and removes empty lists", () => {
+    let out = edit(example, (d) => setPrice(d, "claude-opus-5-5", "input", 3.5));
+    expect(diff(example, out).added).toEqual(["    price: { input: 3.50, output: 20.00, cache_write: 5.00, cache_read: 0.20 }"]);
+    out = edit(out, (d) => setPrice(d, "claude-opus-5-5", "above_tokens", 200000, true));
+    expect(out).toContain("long_context: { above_tokens: 200000 }");
+    out = edit(out, (d) => setList(d, ["models", "claude-opus-5-5", "fallback_to"], []));
+    const v = parse(out);
+    expect(v.ok && v.view.models["claude-opus-5-5"].fallback_to).toBeUndefined();
   });
 });
 

@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createSignal, For, Index, Show } from "solid-js";
 import type { Document } from "yaml";
+import ModelsForm from "./ModelsForm";
 import {
   addEntry,
   addRule,
@@ -53,6 +54,7 @@ export default function RuleForm(props: Props) {
   const modelNames = () => Object.keys(view()?.models ?? {});
 
   const [selected, setSelected] = createSignal<string>("");
+  const [section, setSection] = createSignal<"routing" | "models">("routing");
   // Keep a valid selection when profiles are added, renamed or removed.
   createEffect(() => {
     const names = profileNames();
@@ -98,6 +100,18 @@ export default function RuleForm(props: Props) {
       }
     >
       <div class="rule-form">
+        <div class="subnav">
+          <button class={section() === "routing" ? "active" : ""} onClick={() => setSection("routing")}>
+            Routing
+          </button>
+          <button class={section() === "models" ? "active" : ""} onClick={() => setSection("models")}>
+            Models & prices
+          </button>
+        </div>
+        <Show when={section() === "models"}>
+          <ModelsForm view={view()!} apply={apply} onError={props.onError} />
+        </Show>
+        <Show when={section() === "routing"}>
         {/* ---- general ---- */}
         <div class="form-row">
           <label class="field">
@@ -229,7 +243,7 @@ export default function RuleForm(props: Props) {
         >
           + Tier
         </button>
-        <p class="muted small">Models, capabilities and prices stay in the YAML view for now.</p>
+        </Show>
       </div>
     </Show>
   );

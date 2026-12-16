@@ -411,7 +411,8 @@ pub fn specta_builder() -> tauri_specta::Builder<Wry> {
         rules::read_config,
         rules::check_config,
         rules::preview_config,
-        rules::save_config
+        rules::save_config,
+        rules::bundled_prices
     ])
 }
 

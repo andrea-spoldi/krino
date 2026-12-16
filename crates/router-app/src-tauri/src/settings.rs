@@ -64,6 +64,10 @@ pub struct AppSettings {
     pub recent_dirs: Vec<String>,
     /// Model choice used by the launcher (and the tray menu).
     pub launch_model: LaunchModel,
+    /// Upstream attempts per request in active mode (original + fallbacks).
+    pub max_attempts: u32,
+    /// Largest request body the proxy accepts, in MiB.
+    pub max_request_mb: u32,
 }
 
 pub fn llm_router_home() -> PathBuf {
@@ -87,6 +91,8 @@ impl Default for AppSettings {
             terminal: TerminalKind::Ghostty,
             recent_dirs: Vec::new(),
             launch_model: LaunchModel::DefaultProfile,
+            max_attempts: 3,
+            max_request_mb: 64,
         }
     }
 }
@@ -121,6 +127,12 @@ impl AppSettings {
         if !(self.upstream.starts_with("https://") || self.upstream.starts_with("http://")) {
             return Err("upstream must be an http(s) URL".into());
         }
+        if !(1..=5).contains(&self.max_attempts) {
+            return Err("attempts per request must be between 1 and 5".into());
+        }
+        if !(1..=1024).contains(&self.max_request_mb) {
+            return Err("maximum request size must be between 1 and 1024 MiB".into());
+        }
         if self.db_path.trim().is_empty() || self.config_path.trim().is_empty() {
             return Err("database and config paths cannot be empty".into());
         }
@@ -143,6 +155,23 @@ pub fn ensure_config(path: &Path) -> anyhow::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn advanced_limits_are_checked_and_old_files_get_defaults() {
+        let s = AppSettings {
+            max_attempts: 0,
+            ..AppSettings::default()
+        };
+        assert!(s.validate().unwrap_err().contains("attempts"));
+        let s = AppSettings {
+            max_request_mb: 4096,
+            ..AppSettings::default()
+        };
+        assert!(s.validate().unwrap_err().contains("size"));
+        // A settings file written before these fields existed.
+        let old: AppSettings = serde_json::from_str(r#"{"mode":"active"}"#).unwrap();
+        assert_eq!((old.max_attempts, old.max_request_mb), (3, 64));
+    }
 
     #[test]
     fn defaults_are_valid_and_round_trip() {

@@ -299,8 +299,17 @@ frecce, aggiunta e rimozione); per i tier modello ed effort. Rinominare un tier
 aggiorna tutte le regole e i profili che lo usano; rinominare il profilo di
 default aggiorna `default_profile`. Il form modifica il documento YAML, non lo
 riscrive: cambiano solo le righe toccate, e commenti, allineamenti e ordine
-delle chiavi restano come li hai scritti. Modelli e prezzi per ora si
-modificano nella vista YAML.
+delle chiavi restano come li hai scritti.
+
+Nel Form, la sezione **Models & prices** copre il catalogo dei modelli: rank,
+context window, output massimo, cosa accetta ciascun modello (thinking e
+relative modalità, `tool_choice` forzato, parametri di campionamento), la
+catena di fallback e i prezzi, compresa la fascia per i prompt lunghi. Ogni
+modello mostra da dove arriva il suo prezzo: da `router.yaml`, dal listino
+incluso nell'app (con un pulsante per copiarlo nel file) o da nessuna parte, e
+allora i costi non vengono stimati. Rinominare un modello aggiorna i tier e le
+catene di fallback che lo usano. In fondo, le famiglie: il rank da dare ai
+modelli richiesti che non sono nel catalogo.
 
 La vista **YAML** apre `router.yaml` in un editor (CodeMirror)
 con numeri di riga ed evidenziazione:
@@ -321,6 +330,12 @@ con numeri di riga ed evidenziazione:
 
 Come per `replay`, le regole `last_user_message` si possono rigiocare solo
 sulle richieste registrate con "Log prompt text" attivo.
+
+**Impostazioni avanzate.** In Settings, sotto "Advanced": quanti tentativi fare
+per richiesta in modalità active (primo tentativo, fallback e ritentativo con il
+modello originale; 1 li disattiva) e la dimensione massima di una richiesta, in
+MiB (64 di default). Salvando, il proxy, se è attivo, riparte con i nuovi
+valori.
 
 **Launcher.** Dalla schermata Status o dal menu della barra ("Launch Claude
 Code", con le ultime cartelle usate) l'app apre Claude Code nella cartella
@@ -351,7 +366,7 @@ Stato:
 | 3 | Dashboard dei costi | ✅ |
 | 4 | Editor YAML delle regole con validazione e anteprima `replay` | ✅ |
 | 5 | Editor a form, sullo stesso documento YAML | ✅ |
-| 6 | Modelli e prezzi, impostazioni avanzate | |
+| 6 | Modelli e prezzi, impostazioni avanzate | ✅ |
 | 7 | Avvio al login, avviso all'uscita, pacchetto firmato | |
 
 L'app desktop di Claude non usa `ANTHROPIC_BASE_URL`: legge il gateway dalla
@@ -450,5 +465,5 @@ Note sul calcolo:
 
 ## Prossimo step
 
-Slice 6 dell'app desktop: schermata modelli e prezzi (capacità, fallback,
-prezzi con fascia long context) e impostazioni avanzate.
+Slice 7 dell'app desktop: avvio al login, avviso all'uscita con il proxy
+attivo, pacchetto firmato.

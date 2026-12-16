@@ -76,9 +76,37 @@ export default function Settings(props: Props) {
           />
           Start the proxy when the app starts
         </label>
+        <details class="advanced">
+          <summary>Advanced</summary>
+          <label>
+            Attempts per request
+            <input
+              type="number"
+              min="1"
+              max="5"
+              value={s().max_attempts}
+              onInput={(e) => props.onChange("max_attempts", Number(e.currentTarget.value))}
+            />
+            <span class="hint">
+              Active mode only: the first try plus fallbacks (fallback_to) and the retry with the original model. 1
+              turns both off.
+            </span>
+          </label>
+          <label>
+            Largest request accepted (MiB)
+            <input
+              type="number"
+              min="1"
+              max="1024"
+              value={s().max_request_mb}
+              onInput={(e) => props.onChange("max_request_mb", Number(e.currentTarget.value))}
+            />
+            <span class="hint">Bigger requests are refused with 413. Long sessions with images can exceed the default 64.</span>
+          </label>
+        </details>
         <div class="actions">
           <button type="submit" disabled={props.busy}>Save</button>
-          <span class="hint">A running proxy is restarted to apply mode, address and paths.</span>
+          <span class="hint">A running proxy is restarted to apply these settings.</span>
         </div>
       </form>
     </section>
