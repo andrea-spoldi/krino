@@ -115,6 +115,28 @@ impl Engine {
         self.decide_at(f, Instant::now(), true)
     }
 
+    /// Decides at a given instant (records the session). Used by replay to
+    /// simulate time, so session TTLs behave as they did.
+    pub fn decide_at_instant(&self, f: &RequestFeatures, now: Instant) -> Decision {
+        self.decide_at(f, now, true)
+    }
+
+    /// True if the profile `f` would use has rules that read prompt text
+    /// (`last_user_message` / `system_prompt`).
+    pub fn text_rules(&self, f: &RequestFeatures) -> (bool, bool) {
+        let name = f
+            .model
+            .as_deref()
+            .and_then(|m| m.strip_prefix(ROUTER_PREFIX))
+            .filter(|p| self.profiles.contains_key(*p))
+            .unwrap_or(&self.cfg.default_profile);
+        let rules = &self.profiles[name].rules;
+        (
+            rules.iter().any(|r| r.last_user_message.is_some()),
+            rules.iter().any(|r| r.system_prompt.is_some()),
+        )
+    }
+
     /// Decides without touching session state (e.g. for count_tokens).
     pub fn peek(&self, f: &RequestFeatures) -> Decision {
         self.decide_at(f, Instant::now(), false)

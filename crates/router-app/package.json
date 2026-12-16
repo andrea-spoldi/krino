@@ -1,0 +1,23 @@
+{
+  "name": "llm-router-app",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit",
+    "tauri": "tauri",
+    "bindings": "cd src-tauri && cargo test -p router-app export_bindings"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
+    "solid-js": "^1.9.21"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1",
+    "typescript": "~5.9.3",
+    "vite": "^7.3.8",
+    "vite-plugin-solid": "^2.11.17"
+  }
+}

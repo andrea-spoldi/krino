@@ -18,8 +18,8 @@ MVP: solo Anthropic, routing tra i modelli Claude.
 crates/
   router-core/   libreria: proxy, feature extraction, parser usage SSE,
                  config e motore di regole, adattamento richieste, store, report
-  router-cli/    binario `llm-router` (serve, report, check-config, explain)
-  # router-app/  app Tauri 2 (più avanti), riusa router-core
+  router-cli/    binario `llm-router` (serve, report, replay, check-config, explain)
+  router-app/    app desktop Tauri 2 + SolidJS (frontend qui, Rust in src-tauri/)
 ```
 
 ## Build
@@ -143,6 +143,34 @@ recupera dal database il modello di ogni conversazione recente.
 Stampa la decisione, il motivo e le feature estratte per un body
 `/v1/messages` salvato in un file.
 
+### Rigiocare una configurazione sui log (`replay`)
+
+```bash
+./target/release/llm-router replay --db ~/.llm-router/log.db --config router.yaml \
+    --pricing pricing.example.json --since-hours 168
+```
+
+Riapplica una configurazione, anche modificata, a tutte le richieste
+`/v1/messages` registrate, in ordine di tempo e con un motore nuovo: le
+sessioni sticky e il loro TTL si comportano come se il router fosse stato
+attivo con quella configurazione. Il report mostra:
+
+- quante richieste sarebbero andate su un modello diverso da quello che le ha
+  servite davvero, e quante decisioni cambiano rispetto a quelle registrate al
+  momento (in ombra o attive);
+- il costo stimato con la nuova configurazione, calcolato come per la modalità
+  ombra (cambi di modello dentro una sessione inclusi);
+- la ripartizione per regola e alcuni esempi di decisioni cambiate
+  (`--examples N`, `--json` per l'output completo).
+
+**Limite importante:** il database non salva il system prompt, e salva
+l'ultimo messaggio dell'utente solo se il proxy gira con `--log-prompts`. Senza
+quel testo le regole `last_user_message` non possono scattare, e il replay
+ricade sulle altre regole o sul tier di default. Il report dice quante
+richieste sono interessate. Se vuoi usare `replay` per tarare le regole a
+parole chiave, fai girare il proxy con `--log-prompts`, tenendo presente che i
+prompt finiscono nel database locale.
+
 ### Come viene stimato il costo "ombra"
 
 Nel report, la sezione `shadow routing` confronta il costo reale con quello che
@@ -210,6 +238,50 @@ modello, retry e fallback, le modifiche fatte alle richieste e il confronto tra
 il costo reale e quello stimato se ogni richiesta fosse andata al modello
 chiesto dal client (stessi token, prezzi del modello chiesto; le richieste
 `router/*` non hanno un modello di confronto e sono escluse).
+
+## App desktop (in sviluppo)
+
+Come l'app desktop di Ollama: vive nella barra dei menu, fa girare il proxy al
+suo interno e (dallo Slice 2) lancia Claude Code già collegato al proxy.
+Chiudere la finestra lascia app e proxy attivi; "Quit llm-router" ferma
+entrambi.
+
+Requisiti: Rust, Node.js 20+ e, su macOS, gli strumenti da riga di comando di
+Xcode.
+
+```bash
+cd crates/router-app
+npm install
+npm run tauri dev      # sviluppo, con ricarica del frontend
+npm run tauri build    # pacchetto .app / .dmg
+```
+
+Al primo avvio l'app crea `~/.llm-router/router.yaml` dall'esempio, se non
+esiste, e usa `~/.llm-router/log.db` come database (modificabili nelle
+impostazioni). Le impostazioni dell'app stanno in `settings.json` nella
+cartella di configurazione dell'app. Se sulla porta c'è già un `llm-router
+serve`, l'app lo mostra come "External" e lo usa senza avviarne un secondo.
+
+Dopo aver cambiato un comando o un tipo esposto al frontend, rigenera i tipi
+TypeScript con `npm run bindings`.
+
+Stato:
+
+| Slice | Contenuto | Stato |
+|---|---|---|
+| 0 | Barra dei menu, proxy in-process con start/stop, rilevamento porta occupata, impostazioni | ✅ |
+| 1 | Eventi live dal core, configurazione ricaricabile, schermata Stato | |
+| 2 | Launcher di Claude Code in Ghostty (o altro terminale) con profilo | |
+| 3 | Dashboard dei costi | |
+| 4 | Editor YAML delle regole con validazione e anteprima `replay` | |
+| 5 | Editor a form, sullo stesso documento YAML | |
+| 6 | Modelli e prezzi, impostazioni avanzate | |
+| 7 | Avvio al login, avviso all'uscita, pacchetto firmato | |
+
+L'app desktop di Claude non usa `ANTHROPIC_BASE_URL`: legge il gateway dalla
+sua configurazione di inferenza di terze parti (Developer Mode). Non si può
+quindi "lanciare con il proxy" come Claude Code; una configurazione guidata
+arriverà più avanti.
 
 ## Cosa fa (e cosa non fa)
 
@@ -302,5 +374,5 @@ Note sul calcolo:
 
 ## Prossimo step
 
-App Tauri 2 (`crates/router-app`) sopra `router-core`: configurazione di
-profili e regole, dashboard dei costi.
+Slice 1 dell'app desktop: eventi live dal core, configurazione ricaricabile,
+schermata Stato con le richieste in tempo reale.

@@ -7,8 +7,8 @@ use router_core::config::RoutingMode;
 use router_core::report::{self, Pricing};
 use router_core::router_config::RouterConfig;
 use router_core::routing::Engine;
-use router_core::store::SqliteHistory;
-use router_core::{build_router, features, AppState, ProxyConfig, Store};
+use router_core::server::{self, PortState};
+use router_core::{features, ProxyConfig, Store};
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum Mode {
@@ -70,6 +70,25 @@ enum Cmd {
         /// Router config (required in shadow and active mode).
         #[arg(long, env = "LLM_ROUTER_CONFIG")]
         config: Option<PathBuf>,
+    },
+    /// Re-run a router config over the request log and compare the outcome.
+    Replay {
+        #[arg(long, env = "LLM_ROUTER_DB", default_value = "llm-router.db")]
+        db: PathBuf,
+        #[arg(long, env = "LLM_ROUTER_CONFIG", default_value = "router.yaml")]
+        config: PathBuf,
+        /// Only include the last N hours (0 = everything).
+        #[arg(long, default_value_t = 0)]
+        since_hours: u64,
+        /// JSON pricing file; prices in the config are used too.
+        #[arg(long)]
+        pricing: Option<PathBuf>,
+        /// How many changed decisions to list.
+        #[arg(long, default_value_t = 10)]
+        examples: usize,
+        /// Output JSON instead of text.
+        #[arg(long)]
+        json: bool,
     },
     /// Validate a router config and print its profiles.
     CheckConfig {
@@ -136,37 +155,64 @@ async fn main() -> Result<()> {
                 (Mode::Observe, _) => None,
                 (_, Some(path)) => {
                     let rc = RouterConfig::load(&path)?;
-                    let ttl = rc.session.ttl_minutes;
                     tracing::info!(
                         config = %path.display(), default_profile = %rc.default_profile,
                         mode = cfg.mode.as_str(), "routing enabled"
                     );
-                    let engine = Engine::new(rc)?;
-                    Some(if mode == Mode::Active {
-                        // Keeps conversations on their model across restarts.
-                        engine.with_history(Box::new(SqliteHistory::open(&cfg.db_path, ttl)?))
-                    } else {
-                        engine
-                    })
+                    Some(Engine::new(rc)?)
                 }
                 (_, None) => bail!("--mode {} needs --config <router.yaml>", cfg.mode.as_str()),
             };
-            let store = Store::spawn_writer(&cfg.db_path)?;
-            let app = build_router(AppState::new(cfg.clone(), store, engine)?);
-            let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
+            match server::probe(cfg.listen).await {
+                PortState::Free => {}
+                PortState::Router { mode, upstream } => bail!(
+                    "another llm-router ({mode}, upstream {upstream}) is already listening on {}",
+                    cfg.listen
+                ),
+                PortState::Busy => bail!("{} is already in use by another program", cfg.listen),
+            }
+            let srv = server::start(cfg.clone(), engine).await?;
             tracing::info!(
-                listen = %cfg.listen, upstream = %cfg.upstream, db = %cfg.db_path.display(),
+                listen = %srv.addr, upstream = %cfg.upstream, db = %cfg.db_path.display(),
                 log_prompts = cfg.log_prompts, mode = cfg.mode.as_str(), "llm-router listening"
             );
             tracing::info!(
                 "point Claude Code at it: export ANTHROPIC_BASE_URL=http://{}",
-                cfg.listen
+                srv.addr
             );
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = tokio::signal::ctrl_c().await;
-                })
-                .await?;
+            tokio::signal::ctrl_c().await?;
+            tracing::info!("shutting down");
+            srv.stop(std::time::Duration::from_secs(5)).await?;
+        }
+        Cmd::Replay {
+            db,
+            config,
+            since_hours,
+            pricing,
+            examples,
+            json,
+        } => {
+            let rc = RouterConfig::load(&config)?;
+            let mut prices = pricing
+                .map(|p| Pricing::load(&p))
+                .transpose()?
+                .unwrap_or_default();
+            prices.merge_router_config(&rc);
+            let prices = (!prices.models.is_empty()).then_some(prices);
+            let engine = Engine::new(rc)?;
+            let conn = Store::open(&db)?;
+            let rep = router_core::replay::run(
+                &conn,
+                &engine,
+                since_ms(since_hours)?,
+                prices.as_ref(),
+                examples,
+            )?;
+            if json {
+                println!("{}", serde_json_pretty(&rep)?);
+            } else {
+                print!("{}", router_core::replay::render(&rep));
+            }
         }
         Cmd::CheckConfig { config } => {
             let rc = RouterConfig::load(&config)?;
@@ -218,14 +264,7 @@ async fn main() -> Result<()> {
             config,
         } => {
             let conn = Store::open(&db)?;
-            let since_ms = if since_hours == 0 {
-                0
-            } else {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)?
-                    .as_millis() as i64;
-                now - (since_hours as i64) * 3_600_000
-            };
+            let since_ms = since_ms(since_hours)?;
             let mut prices = pricing
                 .map(|p| Pricing::load(&p))
                 .transpose()?
@@ -243,6 +282,17 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Start of the time window, in ms since the epoch (0 = everything).
+fn since_ms(since_hours: u64) -> Result<i64> {
+    if since_hours == 0 {
+        return Ok(0);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis() as i64;
+    Ok(now - since_hours as i64 * 3_600_000)
 }
 
 fn serde_json_pretty<T: serde::Serialize>(v: &T) -> Result<String> {

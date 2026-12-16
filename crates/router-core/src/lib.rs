@@ -9,9 +9,11 @@ pub mod adapt;
 pub mod config;
 pub mod features;
 pub mod proxy;
+pub mod replay;
 pub mod report;
 pub mod router_config;
 pub mod routing;
+pub mod server;
 pub mod store;
 pub mod usage;
 

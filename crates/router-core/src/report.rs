@@ -365,39 +365,80 @@ fn shadow(
     if rows.is_empty() {
         return Ok(None);
     }
+    let rows = rows
+        .into_iter()
+        .map(
+            |(session, actual, decided, rule, input, output, cache_write, cache_read)| {
+                DecisionRow {
+                    session,
+                    actual,
+                    decided,
+                    rule,
+                    input,
+                    output,
+                    cache_write,
+                    cache_read,
+                }
+            },
+        )
+        .collect();
+    Ok(Some(estimate_decisions(rows, pricing)))
+}
 
+/// One logged request with the model actually used and the model a routing
+/// decision picked.
+#[derive(Debug, Clone)]
+pub struct DecisionRow {
+    pub session: String,
+    pub actual: String,
+    pub decided: String,
+    pub rule: String,
+    pub input: i64,
+    pub output: i64,
+    pub cache_write: i64,
+    pub cache_read: i64,
+}
+
+/// Compares decisions with what actually happened. `rows` must be ordered by
+/// session, then time: a change of decided model inside a session prices that
+/// request's cache reads as cache writes (the new model rebuilds the cache).
+pub fn estimate_decisions(rows: Vec<DecisionRow>, pricing: Option<&Pricing>) -> ShadowReport {
     let mut out = ShadowReport::default();
     let mut matrix: BTreeMap<(String, String), i64> = BTreeMap::new();
     let mut rules: BTreeMap<String, i64> = BTreeMap::new();
     let (mut actual_cost, mut shadow_cost) = (0.0, 0.0);
-    let mut prev: Option<(String, String)> = None; // (session, shadow model)
+    let mut prev: Option<(String, String)> = None; // (session, decided model)
 
-    for (session, actual, shadow_model, rule, inp, outp, cw, cr) in rows {
+    for r in rows {
         out.requests += 1;
-        if shadow_model != actual {
+        if r.decided != r.actual {
             out.changed += 1;
         }
         *matrix
-            .entry((actual.clone(), shadow_model.clone()))
+            .entry((r.actual.clone(), r.decided.clone()))
             .or_default() += 1;
-        *rules.entry(rule).or_default() += 1;
+        *rules.entry(r.rule.clone()).or_default() += 1;
 
-        let switched = matches!(&prev, Some((s, m)) if *s == session && *m != shadow_model);
+        let switched = matches!(&prev, Some((s, m)) if *s == r.session && *m != r.decided);
         if switched {
             out.session_switches += 1;
         }
-        let (s_cw, s_cr) = if switched { (cw + cr, 0) } else { (cw, cr) };
+        let (s_cw, s_cr) = if switched {
+            (r.cache_write + r.cache_read, 0)
+        } else {
+            (r.cache_write, r.cache_read)
+        };
         if let Some(p) = pricing {
             if let (Some(a), Some(sc)) = (
-                p.cost(&actual, inp, outp, cw, cr),
-                p.cost(&shadow_model, inp, outp, s_cw, s_cr),
+                p.cost(&r.actual, r.input, r.output, r.cache_write, r.cache_read),
+                p.cost(&r.decided, r.input, r.output, s_cw, s_cr),
             ) {
                 out.priced_requests += 1;
                 actual_cost += a;
                 shadow_cost += sc;
             }
         }
-        prev = Some((session, shadow_model));
+        prev = Some((r.session, r.decided));
     }
 
     out.matrix = matrix
@@ -418,7 +459,7 @@ fn shadow(
         out.actual_cost_usd = Some(actual_cost);
         out.shadow_cost_usd = Some(shadow_cost);
     }
-    Ok(Some(out))
+    out
 }
 
 /// Summarizes requests served in active mode. The baseline prices the same

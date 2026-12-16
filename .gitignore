@@ -16,3 +16,8 @@
 .vscode/
 *.swp
 *~
+
+# Desktop app (crates/router-app)
+node_modules/
+/crates/router-app/dist/
+/crates/router-app/src-tauri/gen/

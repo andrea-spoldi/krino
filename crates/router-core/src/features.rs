@@ -1,7 +1,7 @@
 //! Cheap, local feature extraction from an Anthropic Messages request body.
 //! Nothing here calls an LLM; these are the signals the rule engine uses.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -19,7 +19,9 @@ pub struct Texts {
     pub last_human: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+// `default`: rows logged by older versions lack newer fields.
+#[serde(default)]
 pub struct RequestFeatures {
     pub model: Option<String>,
     pub stream: bool,
