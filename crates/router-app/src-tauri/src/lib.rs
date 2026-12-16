@@ -270,6 +270,58 @@ async fn recent_requests(
     .map_err(|e| e.to_string())?
 }
 
+/// Time window for the cost dashboard.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum CostRange {
+    Day,
+    Week,
+    Month,
+    /// Since the first request in the log.
+    All,
+}
+
+/// Costs, a time series and breakdowns for the selected window.
+/// `tz_offset_min`: minutes east of UTC, to align buckets to local time.
+#[tauri::command]
+async fn cost_dashboard(
+    state: State<'_, AppState>,
+    range: CostRange,
+    tz_offset_min: i32,
+) -> Result<router_core::dashboard::Dashboard, String> {
+    use router_core::dashboard::{bucket_for, build, first_request_ms, DAY_MS};
+    let s = state.settings.lock().await.clone();
+    let pricing = state.host.pricing();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = router_core::Store::open(Path::new(&s.db_path)).map_err(|e| format!("{e:#}"))?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_millis() as i64;
+        let since = match range {
+            CostRange::Day => now - DAY_MS,
+            CostRange::Week => now - 7 * DAY_MS,
+            CostRange::Month => now - 30 * DAY_MS,
+            CostRange::All => first_request_ms(&conn)
+                .map_err(|e| format!("{e:#}"))?
+                .unwrap_or(now - DAY_MS)
+                .min(now - DAY_MS),
+        };
+        let until = now + 1;
+        build(
+            &conn,
+            since,
+            until,
+            bucket_for(since, until),
+            tz_offset_min,
+            &pricing,
+        )
+        .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Re-reads the router config and applies it without restarting the proxy.
 #[tauri::command]
 async fn reload_config(app: AppHandle, state: State<'_, AppState>) -> Result<Notice, String> {
@@ -328,6 +380,7 @@ pub fn specta_builder() -> tauri_specta::Builder<Wry> {
         get_settings,
         save_settings,
         recent_requests,
+        cost_dashboard,
         reload_config,
         list_profiles,
         pick_folder,

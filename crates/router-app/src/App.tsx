@@ -11,6 +11,7 @@ import {
 import Status from "./Status";
 import Settings from "./Settings";
 import Launcher from "./Launcher";
+import Costs from "./Costs";
 
 const STATE_LABEL: Record<ProxyStatus["state"], string> = {
   running: "Running",
@@ -29,7 +30,8 @@ function errorText(e: unknown): string {
 }
 
 export default function App() {
-  const [page, setPage] = createSignal<"status" | "settings">("status");
+  const [page, setPage] = createSignal<"status" | "costs" | "settings">("status");
+  const [liveCount, setLiveCount] = createSignal(0);
   const [status, setStatus] = createSignal<ProxyStatus | null>(null);
   const [settings, setSettings] = createSignal<AppSettings | null>(null);
   const [requests, setRequests] = createSignal<RequestEvent[]>([]);
@@ -54,7 +56,10 @@ export default function App() {
   onMount(async () => {
     const unlisteners = await Promise.all([
       listen<ProxyStatus>("proxy-status", (e) => setStatus(e.payload)),
-      listen<RequestEvent>("request", (e) => setRequests((r) => [e.payload, ...r].slice(0, MAX_ROWS))),
+      listen<RequestEvent>("request", (e) => {
+        setRequests((r) => [e.payload, ...r].slice(0, MAX_ROWS));
+        setLiveCount((c) => c + 1);
+      }),
       listen<BackendNotice>("notice", (e) => {
         show({ kind: e.payload.ok ? "ok" : "error", text: e.payload.message });
         refreshProfiles();
@@ -110,6 +115,9 @@ export default function App() {
           <button class={`tab ${page() === "status" ? "active" : ""}`} onClick={() => setPage("status")}>
             Status
           </button>
+          <button class={`tab ${page() === "costs" ? "active" : ""}`} onClick={() => setPage("costs")}>
+            Costs
+          </button>
           <button class={`tab ${page() === "settings" ? "active" : ""}`} onClick={() => setPage("settings")}>
             Settings
           </button>
@@ -146,6 +154,9 @@ export default function App() {
               </Show>
             }
           />
+        </Match>
+        <Match when={page() === "costs"}>
+          <Costs version={liveCount()} />
         </Match>
         <Match when={page() === "settings" && settings()}>
           {(s) => (

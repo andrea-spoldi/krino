@@ -279,6 +279,16 @@ secondi senza riavviare il proxy. Le conversazioni in corso restano sul loro
 modello, e una configurazione non valida viene segnalata lasciando attiva
 quella precedente. C'è anche il pulsante "Reload config".
 
+**Costi.** La pagina Costs mostra, per 24 ore, 7 giorni, 30 giorni o tutto il
+log: costo totale, risparmio rispetto ai modelli chiesti dal client, richieste
+dirottate ed errori, percentuale di cache; un grafico nel tempo (orario fino a
+due giorni, poi giornaliero) del costo reale contro quello sui modelli chiesti,
+con vista a tabella; la ripartizione per modello, per regola e per percorso
+"chiesto → servito". In modalità ombra stima anche quanto sarebbero costate le
+scelte del router, senza la penalità della ricostruzione del cache (per quella
+c'è `llm-router replay`). Le richieste di modelli senza prezzo vengono
+elencate e non entrano nei costi.
+
 **Launcher.** Dalla schermata Status o dal menu della barra ("Launch Claude
 Code", con le ultime cartelle usate) l'app apre Claude Code nella cartella
 scelta, nel terminale impostato (Ghostty, Terminal o iTerm2), con
@@ -305,7 +315,7 @@ Stato:
 | 0 | Barra dei menu, proxy in-process con start/stop, rilevamento porta occupata, impostazioni | ✅ |
 | 1 | Eventi live dal core, configurazione ricaricabile, schermata Stato | ✅ |
 | 2 | Launcher di Claude Code in Ghostty (o altro terminale) con profilo | ✅ |
-| 3 | Dashboard dei costi | |
+| 3 | Dashboard dei costi | ✅ |
 | 4 | Editor YAML delle regole con validazione e anteprima `replay` | |
 | 5 | Editor a form, sullo stesso documento YAML | |
 | 6 | Modelli e prezzi, impostazioni avanzate | |
@@ -407,5 +417,5 @@ Note sul calcolo:
 
 ## Prossimo step
 
-Slice 3 dell'app desktop: dashboard dei costi su un intervallo di tempo, per
-modello e per regola.
+Slice 4 dell'app desktop: editor YAML delle regole con validazione in tempo
+reale e anteprima `replay` prima di salvare.

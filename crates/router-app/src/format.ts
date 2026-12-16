@@ -22,7 +22,10 @@ export function tokens(n: number | null | undefined): string {
 export function usd(v: number | null | undefined): string {
   if (v == null) return "–";
   if (v === 0) return "$0";
-  return v < 1 ? `$${v.toFixed(4)}` : `$${v.toFixed(2)}`;
+  if (Math.abs(v) >= 1) return `$${v.toFixed(2)}`;
+  // Below $1: two significant digits, at least two decimals ($0.40, $0.017, $0.0012).
+  const decimals = Math.max(2, 1 - Math.floor(Math.log10(Math.abs(v))));
+  return `$${v.toFixed(decimals)}`;
 }
 
 export function ms(v: number | null | undefined): string {

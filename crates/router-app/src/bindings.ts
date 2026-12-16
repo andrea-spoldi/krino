@@ -19,6 +19,11 @@ export const commands = {
 	saveSettings: (settings: AppSettings_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ProxyStatus_Serialize>("save_settings", { settings }, options),
 	/** The latest requests from the log (newest first), with cost estimates. */
 	recentRequests: (limit: number, options?: InvokeOptions) => __TAURI_INVOKE<RequestEvent_Serialize[]>("recent_requests", { limit }, options),
+	/**
+	 * Costs, a time series and breakdowns for the selected window.
+	 * `tz_offset_min`: minutes east of UTC, to align buckets to local time.
+	 */
+	costDashboard: (range: CostRange, tzOffsetMin: number, options?: InvokeOptions) => __TAURI_INVOKE<Dashboard>("cost_dashboard", { range, tzOffsetMin }, options),
 	/** Re-reads the router config and applies it without restarting the proxy. */
 	reloadConfig: (options?: InvokeOptions) => __TAURI_INVOKE<Notice>("reload_config", undefined, options),
 	/** Profiles defined in the router config. */
@@ -102,6 +107,45 @@ export type AppSettings_Serialize = {
 	recent_dirs: string[],
 	/**  Model choice used by the launcher (and the tray menu). */
 	launch_model: LaunchModel,
+};
+
+export type Breakdown = {
+	key: string,
+	requests: number,
+	cost_usd: number | null,
+	compared_cost_usd: number | null,
+	requested_cost_usd: number | null,
+};
+
+export type Bucket = {
+	start_ms: number | null,
+	requests: number,
+	cost_usd: number | null,
+	/**  Compared requests only (see `Totals`). */
+	compared_cost_usd: number | null,
+	requested_cost_usd: number | null,
+};
+
+/**  Time window for the cost dashboard. */
+export type CostRange = "day" | "week" | "month" | 
+/**  Since the first request in the log. */
+"all";
+
+export type Dashboard = {
+	since_ms: number | null,
+	until_ms: number | null,
+	bucket_ms: number | null,
+	totals: Totals,
+	/**  Every bucket in the window, empty ones included. */
+	series: Bucket[],
+	/**  By the model that served the request, most expensive first. */
+	by_model: Breakdown[],
+	/**  By routing rule ("—" when no decision was logged). */
+	by_rule: Breakdown[],
+	/**  "requested → served". */
+	by_route: Breakdown[],
+	/**  Models seen without a price (their requests are not costed). */
+	unpriced_models: string[],
 };
 
 /**  Which model a launched Claude Code session asks for. */
@@ -223,6 +267,36 @@ export type RequestEvent_Serialize = {
 export type TerminalKind = "ghostty" | 
 /**  macOS Terminal.app */
 "terminal" | "iterm2";
+
+export type Totals = {
+	requests: number,
+	errors: number,
+	/**  Served by a model other than the one requested. */
+	rerouted: number,
+	input_tokens: number | null,
+	output_tokens: number | null,
+	cache_read_tokens: number | null,
+	cache_write_tokens: number | null,
+	/**  cache_read / (input + cache_write + cache_read) */
+	cache_hit_ratio: number | null,
+	/**  Requests with a price for the model that served them. */
+	priced_requests: number,
+	cost_usd: number | null,
+	/**  Requests priced on both the served and the requested model. */
+	compared_requests: number,
+	/**  Cost of the compared requests on the model that served them. */
+	compared_cost_usd: number | null,
+	/**  Cost of the compared requests on the requested model. */
+	requested_cost_usd: number | null,
+	/**  Shadow-mode requests priced on both the actual and the decided model. */
+	shadow_requests: number,
+	shadow_actual_usd: number | null,
+	/**
+	 *  Same tokens on the model the router would have chosen (no cache
+	 *  rebuild penalty: see `replay` for the full estimate).
+	 */
+	shadow_decided_usd: number | null,
+};
 
 /* Tauri Specta runtime */
 type EventEmit<T> = [T] extends [null] ? () => Promise<void> : (payload: T) => Promise<void>;

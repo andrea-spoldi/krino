@@ -7,6 +7,7 @@
 
 pub mod adapt;
 pub mod config;
+pub mod dashboard;
 pub mod events;
 pub mod features;
 pub mod proxy;
