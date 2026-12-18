@@ -332,6 +332,27 @@ numbers and highlighting:
 As with `replay`, `last_user_message` rules can only be replayed on requests
 recorded with "Log prompt text" on.
 
+**Rules in Git.** To share one configuration across a team, or to keep a
+history of it, set a repository in Settings → "Rules in Git" (URL, branch and
+the file's path in the repository). The Rules page then has two buttons:
+
+- **Import…** fetches the file from the branch and shows what would change
+  compared with the editor. "Load into editor" puts it in the editor as an
+  unsaved edit: it is validated and previewed like any other, and applied only
+  when you save.
+- **Export…** commits the *saved* `router.yaml` (unsaved edits are not
+  included, so the button waits until you save) to the branch and pushes it,
+  with the message you enter. If the repository already has the same content,
+  nothing is committed.
+
+KrinoLM runs your own `git`: SSH keys, the credential helper and the Keychain
+work as in a terminal, and the app stores no credentials. Git runs without
+prompts and with a 60-second timeout, so a missing credential shows up as
+git's error message. Commits use your git identity (`user.name`,
+`user.email`). The app works in its own clone, in its data folder, which it
+resets to the remote branch before every operation; your working copies are
+never touched.
+
 **Advanced settings.** In Settings, under "Advanced": how many attempts to make
 per request in active mode (first attempt, fallbacks and the retry with the
 original model; 1 turns them off) and the maximum request size, in MiB (64 by

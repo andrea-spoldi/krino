@@ -7,7 +7,7 @@ use krinolm_core::router_config::RouterConfig;
 use krinolm_core::routing::Engine;
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 use crate::host::build_pricing;
 use crate::{notify, AppState, CostRange, Notice};
@@ -242,6 +242,45 @@ fn write_with_backup(path: &Path, content: &str) -> Result<(), String> {
     let tmp = path.with_extension("yaml.tmp");
     std::fs::write(&tmp, content).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))
+}
+
+fn git_cache(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    app.path()
+        .app_data_dir()
+        .map(|d| d.join("git"))
+        .map_err(|e| format!("cannot find the app data folder: {e}"))
+}
+
+/// Reads router.yaml from the configured Git repository. Nothing is written:
+/// the frontend loads it into the editor, where it is validated and saved
+/// like any other edit.
+#[tauri::command]
+pub async fn git_import(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::gitsync::Imported, String> {
+    let src = state.settings.lock().await.git.clone();
+    crate::gitsync::import(&src, &git_cache(&app)?).await
+}
+
+/// Commits the saved router.yaml (not unsaved edits) to the configured branch
+/// and pushes it.
+#[tauri::command]
+pub async fn git_export(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    message: String,
+) -> Result<crate::gitsync::Exported, String> {
+    let s = state.settings.lock().await.clone();
+    let content = std::fs::read_to_string(&s.config_path)
+        .map_err(|e| format!("cannot read {}: {e}", s.config_path))?;
+    RouterConfig::check(&content).map_err(|e| {
+        format!(
+            "the saved config is not valid, so it was not exported: {}",
+            e.message
+        )
+    })?;
+    crate::gitsync::export(&s.git, &git_cache(&app)?, &content, &message).await
 }
 
 #[cfg(test)]

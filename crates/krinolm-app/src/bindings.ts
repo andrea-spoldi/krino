@@ -47,6 +47,17 @@ export const commands = {
 	/** Whether the app opens at login (a LaunchAgent pointing at this copy of the app). */
 	getLoginItem: (options?: InvokeOptions) => __TAURI_INVOKE<boolean>("get_login_item", undefined, options),
 	setLoginItem: (enabled: boolean, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("set_login_item", { enabled }, options),
+	/**
+	 * Reads router.yaml from the configured Git repository. Nothing is written:
+	 * the frontend loads it into the editor, where it is validated and saved
+	 * like any other edit.
+	 */
+	gitImport: (options?: InvokeOptions) => __TAURI_INVOKE<Imported_Serialize>("git_import", undefined, options),
+	/**
+	 * Commits the saved router.yaml (not unsaved edits) to the configured branch
+	 * and pushes it.
+	 */
+	gitExport: (message: string, options?: InvokeOptions) => __TAURI_INVOKE<Exported_Serialize>("git_export", { message }, options),
 };
 
 /** Built-in Tauri events */
@@ -111,6 +122,8 @@ export type AppSettings_Deserialize = {
 	max_request_mb?: number,
 	/**  Ask before quitting while Claude Code sessions are using the proxy. */
 	confirm_quit?: boolean,
+	/**  Git repository to import router.yaml from and export it to. */
+	git?: GitSource_Deserialize,
 };
 
 export type AppSettings_Serialize = {
@@ -134,6 +147,8 @@ export type AppSettings_Serialize = {
 	max_request_mb: number,
 	/**  Ask before quitting while Claude Code sessions are using the proxy. */
 	confirm_quit: boolean,
+	/**  Git repository to import router.yaml from and export it to. */
+	git: GitSource_Serialize,
 };
 
 export type Breakdown = {
@@ -306,6 +321,66 @@ export type Dashboard = {
 	by_route: Breakdown[],
 	/**  Models seen without a price (their requests are not costed). */
 	unpriced_models: string[],
+};
+
+export type Exported = Exported_Serialize | Exported_Deserialize;
+
+export type Exported_Deserialize = {
+	/**  `None` when the repository already had the same content. */
+	commit?: GitCommit | null,
+	message: string,
+};
+
+export type Exported_Serialize = {
+	/**  `None` when the repository already had the same content. */
+	commit: GitCommit | null,
+	message: string,
+};
+
+export type GitCommit = {
+	sha: string,
+	subject: string,
+	author: string,
+	/**  Seconds since the epoch (f64: specta rejects i64). */
+	time: number | null,
+};
+
+/**  Where router.yaml lives in Git. An empty URL means "not configured". */
+export type GitSource = GitSource_Serialize | GitSource_Deserialize;
+
+/**  Where router.yaml lives in Git. An empty URL means "not configured". */
+export type GitSource_Deserialize = {
+	/**  Clone URL: `git@github.com:org/repo.git`, `https://…`, or a local path. */
+	url?: string,
+	branch?: string,
+	/**  Path of the file inside the repository. */
+	path?: string,
+};
+
+/**  Where router.yaml lives in Git. An empty URL means "not configured". */
+export type GitSource_Serialize = {
+	/**  Clone URL: `git@github.com:org/repo.git`, `https://…`, or a local path. */
+	url: string,
+	branch: string,
+	/**  Path of the file inside the repository. */
+	path: string,
+};
+
+/**  The file as found in the repository. */
+export type Imported = Imported_Serialize | Imported_Deserialize;
+
+/**  The file as found in the repository. */
+export type Imported_Deserialize = {
+	/**  `None` when the branch exists but the file does not (yet). */
+	content?: string | null,
+	commit: GitCommit,
+};
+
+/**  The file as found in the repository. */
+export type Imported_Serialize = {
+	/**  `None` when the branch exists but the file does not (yet). */
+	content: string | null,
+	commit: GitCommit,
 };
 
 /**  Which model a launched Claude Code session asks for. */

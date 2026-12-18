@@ -7,6 +7,8 @@ import {
 } from "./bindings";
 import YamlEditor, { type EditorHandle } from "./YamlEditor";
 import RuleForm from "./RuleForm";
+import GitPanel from "./GitPanel";
+import type { GitSource_Serialize as GitSource } from "./bindings";
 import { shortModel, time, usd } from "./format";
 
 const RANGES: { value: CostRange; label: string }[] = [
@@ -20,6 +22,8 @@ type Props = {
   /** Bumped when the backend reports a config change (file edited elsewhere). */
   externalVersion: number;
   onNotice: (ok: boolean, text: string) => void;
+  git: GitSource | null;
+  onOpenSettings: () => void;
 };
 
 export default function Rules(props: Props) {
@@ -178,6 +182,14 @@ export default function Rules(props: Props) {
             </button>
           </div>
         </div>
+        <GitPanel
+          git={props.git}
+          text={text()}
+          dirty={dirty()}
+          onLoad={fromForm}
+          onNotice={props.onNotice}
+          onOpenSettings={props.onOpenSettings}
+        />
         <Show when={changedOnDisk()}>
           <p class="notice error">
             The file changed on disk while you were editing. Saving will overwrite it;{" "}

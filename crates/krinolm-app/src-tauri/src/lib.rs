@@ -4,6 +4,7 @@
 //! process, and launches Claude Code already pointed at it. Closing the window
 //! keeps the app (and the proxy) running; Quit stops both.
 
+mod gitsync;
 mod host;
 mod launcher;
 mod quit;
@@ -436,7 +437,9 @@ pub fn specta_builder() -> tauri_specta::Builder<Wry> {
         rules::save_config,
         rules::bundled_prices,
         get_login_item,
-        set_login_item
+        set_login_item,
+        rules::git_import,
+        rules::git_export
     ])
 }
 

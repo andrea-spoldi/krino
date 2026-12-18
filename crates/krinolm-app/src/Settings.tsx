@@ -86,6 +86,37 @@ export default function Settings(props: Props) {
           />
           Ask before quitting if Claude Code used the proxy in the last 30 minutes
         </label>
+        <fieldset class="git-settings">
+          <legend>Rules in Git</legend>
+          <p class="hint">
+            Import router.yaml from a repository, or export it there, from the Rules page. KrinoLM runs your git, with
+            your SSH keys and credential helper, and stores no credentials.
+          </p>
+          <label>
+            Repository
+            <input
+              placeholder="git@github.com:team/krinolm-config.git"
+              value={s().git.url}
+              onInput={(e) => props.onChange("git", { ...s().git, url: e.currentTarget.value })}
+            />
+          </label>
+          <div class="form-row">
+            <label>
+              Branch
+              <input
+                value={s().git.branch}
+                onInput={(e) => props.onChange("git", { ...s().git, branch: e.currentTarget.value })}
+              />
+            </label>
+            <label>
+              File in the repository
+              <input
+                value={s().git.path}
+                onInput={(e) => props.onChange("git", { ...s().git, path: e.currentTarget.value })}
+              />
+            </label>
+          </div>
+        </fieldset>
         <details class="advanced">
           <summary>Advanced</summary>
           <label>

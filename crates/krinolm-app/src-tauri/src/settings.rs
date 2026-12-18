@@ -70,6 +70,8 @@ pub struct AppSettings {
     pub max_request_mb: u32,
     /// Ask before quitting while Claude Code sessions are using the proxy.
     pub confirm_quit: bool,
+    /// Git repository to import router.yaml from and export it to.
+    pub git: crate::gitsync::GitSource,
 }
 
 pub fn krinolm_home() -> PathBuf {
@@ -96,6 +98,11 @@ impl Default for AppSettings {
             max_attempts: 3,
             max_request_mb: 64,
             confirm_quit: true,
+            git: crate::gitsync::GitSource {
+                url: String::new(),
+                branch: "main".into(),
+                path: "router.yaml".into(),
+            },
         }
     }
 }
@@ -136,6 +143,7 @@ impl AppSettings {
         if !(1..=1024).contains(&self.max_request_mb) {
             return Err("maximum request size must be between 1 and 1024 MiB".into());
         }
+        self.git.validate()?;
         if self.db_path.trim().is_empty() || self.config_path.trim().is_empty() {
             return Err("database and config paths cannot be empty".into());
         }
@@ -175,6 +183,11 @@ mod tests {
         let old: AppSettings = serde_json::from_str(r#"{"mode":"active"}"#).unwrap();
         assert_eq!((old.max_attempts, old.max_request_mb), (3, 64));
         assert!(old.confirm_quit);
+        assert_eq!(
+            (old.git.branch.as_str(), old.git.path.as_str()),
+            ("main", "router.yaml")
+        );
+        assert!(!old.git.is_configured());
     }
 
     #[test]

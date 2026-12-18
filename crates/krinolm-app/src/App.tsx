@@ -168,6 +168,8 @@ export default function App() {
           <Rules
             externalVersion={configVersion()}
             onNotice={(ok, text) => show({ kind: ok ? "ok" : "error", text })}
+            git={settings()?.git ?? null}
+            onOpenSettings={() => setPage("settings")}
           />
         </Match>
         <Match when={page() === "settings" && settings()}>

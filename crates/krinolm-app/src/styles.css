@@ -277,3 +277,27 @@ details.advanced { margin: 6px 0 4px; border-top: 1px solid var(--border); paddi
 details.advanced summary { cursor: pointer; font-weight: 600; font-size: 13px; color: var(--muted); margin-bottom: 8px; }
 
 .block { display: block; }
+
+/* ---- git ---- */
+.git-panel { margin-top: 8px; }
+.git-bar { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+.git-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+.git-where { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.git-box { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-top: 8px; background: var(--bg); }
+.git-box p { margin: 0 0 8px; }
+.pre { white-space: pre-wrap; }
+.ok.small { color: var(--ok); }
+.diff { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; border: 1px solid var(--border); border-radius: 6px; max-height: 320px; overflow: auto; margin-bottom: 8px; background: var(--card); }
+.diff-line { display: grid; grid-template-columns: 34px 34px 16px 1fr; white-space: pre; }
+.diff-line.add { background: color-mix(in srgb, var(--ok) 14%, transparent); }
+.diff-line.del { background: color-mix(in srgb, var(--err) 14%, transparent); }
+.diff-no { color: var(--muted); text-align: right; padding-right: 6px; user-select: none; }
+.diff-sign { color: var(--muted); user-select: none; }
+.diff-gap { color: var(--muted); text-align: center; border-top: 1px dashed var(--border); border-bottom: 1px dashed var(--border); }
+.diff-add { color: var(--ok); font-weight: 600; }
+.diff-del { color: var(--err); font-weight: 600; }
+.field-inline { display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 8px; }
+.field-inline input { font: inherit; font-weight: 400; font-size: 13px; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--card); color: var(--text); }
+fieldset.git-settings { border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px 4px; margin: 10px 0; }
+fieldset.git-settings legend { font-size: 13px; font-weight: 600; padding: 0 4px; }
+fieldset.git-settings .form-row label { flex: 1; }
