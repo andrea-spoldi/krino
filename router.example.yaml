@@ -147,3 +147,33 @@ profiles:
 #     limit: 150
 #     mode: enforce
 #     on_exceed: block
+
+# Amazon Bedrock as a second provider (Claude in Amazon Bedrock, the
+# bedrock-mantle endpoint: same Messages API, model ids with "anthropic.").
+# A model with `provider` is served there; the rest stays on Anthropic. Use it
+# like any model: in tiers, as a fallback_to target (e.g. Anthropic Opus ->
+# Opus on Bedrock on 529), in budget scopes. Global endpoint prices equal
+# Anthropic's; regional ones cost 10% more.
+#   https://platform.claude.com/docs/en/build-with-claude/claude-in-amazon-bedrock
+#
+# providers:
+#   bedrock:
+#     kind: bedrock_mantle
+#     region: eu-central-1
+#     auth: aws_profile          # SigV4 via `aws configure export-credentials` (AWS CLI v2)
+#     profile: default           # optional; absent = the default credential chain
+#     # auth: bearer_env         # or an Amazon Bedrock API key from an environment variable
+#     # bearer_env: AWS_BEARER_TOKEN_BEDROCK
+#     anthropic_beta: forward    # or drop, if Bedrock rejects a beta the client sends
+#
+# Then, under `models:`:
+#   claude-opus-5-5@bedrock:
+#     provider: bedrock
+#     upstream_model: anthropic.claude-opus-5-5
+#     rank: 3
+#     context_window: 1000000
+#     max_output: 128000
+#     thinking_modes: [adaptive]
+#     forced_tool_choice: false
+#     sampling_params: false
+#     price: { input: 4.00, output: 20.00, cache_write: 5.00, cache_read: 0.20 }

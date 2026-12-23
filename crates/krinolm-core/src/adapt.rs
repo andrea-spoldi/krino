@@ -38,9 +38,13 @@ pub fn rewrite(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    if old_model != target_model {
-        obj.insert("model".into(), Value::String(target_model.into()));
-        changes.push(format!("model:{old_model}->{target_model}"));
+    // A model served by another provider is sent under the provider's id.
+    let wire_model = spec
+        .and_then(|s| s.upstream_model.as_deref())
+        .unwrap_or(target_model);
+    if old_model != wire_model {
+        obj.insert("model".into(), Value::String(wire_model.into()));
+        changes.push(format!("model:{old_model}->{wire_model}"));
     }
 
     if let Some(spec) = spec {

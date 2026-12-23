@@ -11,6 +11,7 @@ pub mod config;
 pub mod dashboard;
 pub mod events;
 pub mod features;
+pub mod providers;
 pub mod proxy;
 pub mod replay;
 pub mod report;

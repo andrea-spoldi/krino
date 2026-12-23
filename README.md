@@ -3,7 +3,8 @@
 *The right model for every task.*
 
 A local router between your IDE/agents and the LLM that picks the model based on the task.
-MVP: Anthropic only, routing among Claude models.
+It routes among Claude models, served by Anthropic and, optionally, by Amazon
+Bedrock as a second provider.
 
 **Status: Step 3, active routing.** Three modes:
 
@@ -174,6 +175,71 @@ budgets:
   without `ANTHROPIC_BASE_URL` bypasses them, and costs are estimates (see
   [Prices](#prices)). For hard limits use the provider's own spend limits.
 - `replay` does not simulate budgets.
+
+### Amazon Bedrock as a second provider
+
+KrinoLM can send some requests to **Claude in Amazon Bedrock** (the
+`bedrock-mantle` endpoint) instead of Anthropic. That endpoint takes the same
+Messages API body and streams the same SSE events, at
+`https://bedrock-mantle.<region>.api.aws/anthropic/v1/messages`, with model ids
+prefixed by `anthropic.` (for example `anthropic.claude-opus-5-5`).
+
+A Bedrock model is a catalog entry with a `provider`:
+
+```yaml
+providers:
+  bedrock:
+    kind: bedrock_mantle
+    region: eu-central-1
+    auth: aws_profile        # default; or bearer_env
+    profile: default         # optional AWS CLI profile
+
+models:
+  claude-opus-5-5@bedrock:
+    provider: bedrock
+    upstream_model: anthropic.claude-opus-5-5
+    rank: 3
+    context_window: 1000000
+    max_output: 128000
+    thinking_modes: [adaptive]
+    forced_tool_choice: false
+    sampling_params: false
+    price: { input: 4.00, output: 20.00, cache_write: 5.00, cache_read: 0.20 }
+  claude-opus-5-5:
+    # ...
+    fallback_to: [claude-opus-5-5@bedrock]   # Anthropic overloaded -> same model on Bedrock
+```
+
+It then works like any other model: in tiers, as a `fallback_to` target, in
+budget scopes. The log, prices, budgets and the Costs page use the catalog name
+(`claude-opus-5-5@bedrock`), and the `provider` column records where each
+request went (`via=bedrock` in the log line). Requests go to a provider only in
+active mode.
+
+- **Credentials are never stored.** With `auth: aws_profile` (the default)
+  KrinoLM runs your AWS CLI v2 (`aws configure export-credentials`), so SSO,
+  assumed roles and static keys work as they do in a terminal, keeps the
+  credentials in memory until they expire and signs each request with SigV4. If
+  an SSO session has expired, the error tells you to run `aws sso login`. With
+  `auth: bearer_env`, KrinoLM reads an Amazon Bedrock API key from the
+  environment variable named in `bearer_env`. This is handier for `krino serve`
+  than for the app, which does not see your shell's variables.
+- **The client's Anthropic credentials are never sent to Bedrock**, and Bedrock
+  credentials never reach Anthropic.
+- `anthropic-beta` is forwarded by default. If Bedrock rejects a beta that
+  Claude Code sends, set `anthropic_beta: drop`. In any case, a 400 on a
+  rewritten request is retried as the client sent it, at Anthropic (see
+  [Safety net](#safety-net)).
+- `count_tokens` stays with Anthropic even when the decision points to a
+  Bedrock model: Bedrock may not serve it, and the count is the same. Anthropic
+  also remains the default upstream, so Claude Code still needs its usual
+  credentials.
+- Prices: on the global endpoint Bedrock's Claude prices equal Anthropic's;
+  regional endpoints cost 10% more. Set the price of each Bedrock model
+  accordingly.
+- Not available on `bedrock-mantle`: the Models endpoint, server-side tools
+  (web search, code execution, web fetch), the Files API and URL sources,
+  batches.
 
 ### Trying out rules
 

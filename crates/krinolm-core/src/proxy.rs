@@ -51,6 +51,8 @@ struct Inner {
     store: StoreHandle,
     /// Required in shadow and active mode.
     engine: Option<Engine>,
+    /// Requests to models served by another provider (active mode).
+    providers: crate::providers::Providers,
 }
 
 impl AppState {
@@ -72,6 +74,7 @@ impl AppState {
                 http,
                 store,
                 engine,
+                providers: Default::default(),
             }),
         })
     }
@@ -156,6 +159,23 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// Why an upstream request could not be sent.
+#[derive(Debug)]
+enum SendError {
+    /// Credentials or configuration of a provider (e.g. the AWS CLI failed).
+    Provider(String),
+    Http(reqwest::Error),
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SendError::Provider(m) => f.write_str(m),
+            SendError::Http(e) => write!(f, "{e}"),
+        }
+    }
 }
 
 fn anthropic_error(status: StatusCode, kind: &str, message: &str) -> Response {
@@ -307,6 +327,16 @@ async fn forward(State(state): State<AppState>, req: Request) -> Response {
         .and_then(|f| f.model.clone())
         .unwrap_or_default();
 
+    // The provider serving an attempt's model, if not Anthropic (active mode).
+    let provider_of = |model: &str| -> Option<(String, crate::router_config::ProviderSpec)> {
+        if !active {
+            return None;
+        }
+        let cfg = s.engine.as_ref()?.config();
+        let name = cfg.models.get(model)?.provider.clone()?;
+        let spec = cfg.providers.get(&name)?.clone();
+        Some((name, spec))
+    };
     // Plan the first attempt.
     let original = Attempt {
         body: body.clone(),
@@ -314,7 +344,13 @@ async fn forward(State(state): State<AppState>, req: Request) -> Response {
         changes: vec![],
     };
     let mut attempt = original.clone();
-    if active {
+    // count_tokens stays with Anthropic: providers may not serve it, and the
+    // count for the same model is the same.
+    let count_elsewhere = is_count
+        && decision
+            .as_ref()
+            .is_some_and(|d| provider_of(&d.model).is_some());
+    if active && !count_elsewhere {
         if let (Some(d), Some(engine)) = (&decision, s.engine.as_ref()) {
             match adapt::rewrite(
                 &body,
@@ -339,11 +375,37 @@ async fn forward(State(state): State<AppState>, req: Request) -> Response {
 
     let url = format!("{}{}", s.cfg.upstream, path_and_query);
     let send = |a: &Attempt| {
-        s.http
-            .request(parts.method.clone(), &url)
-            .headers(fwd_headers.clone())
-            .body(a.body.clone())
-            .send()
+        let provider = provider_of(&a.model);
+        let method = parts.method.clone();
+        let body = a.body.clone();
+        let (url, fwd_headers, path_and_query) = (&url, &fwd_headers, &path_and_query);
+        async move {
+            let (target, headers) = match &provider {
+                None => (url.clone(), fwd_headers.clone()),
+                Some((name, spec)) => {
+                    let p = s
+                        .providers
+                        .prepare(
+                            name,
+                            spec,
+                            method.as_str(),
+                            path_and_query,
+                            fwd_headers,
+                            &body,
+                        )
+                        .await
+                        .map_err(SendError::Provider)?;
+                    (p.url, p.headers)
+                }
+            };
+            s.http
+                .request(method, &target)
+                .headers(headers)
+                .body(body)
+                .send()
+                .await
+                .map_err(SendError::Http)
+        }
     };
 
     let mut tried_models: Vec<String> = vec![attempt.model.clone()];
@@ -360,16 +422,23 @@ async fn forward(State(state): State<AppState>, req: Request) -> Response {
                 rec.transport_error = Some(e.to_string());
                 rec.attempts = attempts;
                 rec.routed_model = active.then(|| attempt.model.clone());
+                rec.provider = provider_of(&attempt.model).map(|(n, _)| n);
+                let message = match &e {
+                    SendError::Provider(m) => format!("KrinoLM: {m}"),
+                    SendError::Http(_) => "KrinoLM could not reach the upstream API".to_string(),
+                };
                 log_line(&rec);
                 s.store.log(rec);
-                return anthropic_error(
-                    StatusCode::BAD_GATEWAY,
-                    "api_error",
-                    "KrinoLM could not reach the upstream API",
-                );
+                return anthropic_error(StatusCode::BAD_GATEWAY, "api_error", &message);
             }
         };
         let status = resp.status().as_u16();
+        // Rejected credentials: ask the AWS CLI again next time.
+        if status == 401 || status == 403 {
+            if let Some((name, _)) = provider_of(&attempt.model) {
+                s.providers.invalidate(&name).await;
+            }
+        }
         if !active || rec.decision.is_none() || attempts >= s.cfg.max_attempts {
             break resp;
         }
@@ -431,6 +500,7 @@ async fn forward(State(state): State<AppState>, req: Request) -> Response {
     rec.routed_model = active
         .then(|| attempt.model.clone())
         .filter(|m| !m.is_empty());
+    rec.provider = provider_of(&attempt.model).map(|(n, _)| n);
     rec.adaptations = attempt.changes.clone();
     rec.fallback = (!fallback_notes.is_empty()).then(|| fallback_notes.join(";"));
 
@@ -570,6 +640,9 @@ fn log_line(r: &LogRecord) {
             } else {
                 format!(" routed={routed} [{}]", d.rule)
             };
+            if let Some(p) = &r.provider {
+                s.push_str(&format!(" via={p}"));
+            }
             if let Some(fb) = &r.fallback {
                 s.push_str(&format!(" fallback={fb}"));
             }
@@ -645,6 +718,13 @@ impl Observer {
         } else {
             Usage::default()
         };
+        // A provider answers with its own model id (e.g. anthropic.claude-opus-5-5):
+        // record the catalog name, so prices, budgets and sessions find it.
+        if self.rec.provider.is_some() {
+            if let Some(m) = &self.rec.routed_model {
+                self.rec.usage.response_model = Some(m.clone());
+            }
+        }
         log_line(&self.rec);
         self.store.log(self.rec);
     }
