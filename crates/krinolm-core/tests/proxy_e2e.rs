@@ -806,3 +806,85 @@ async fn active_report_compares_with_requested_models() {
     assert!((a.baseline_cost_usd.unwrap() - expected_base).abs() < 1e-12);
     assert!(krinolm_core::report::render(&rep).contains("-- active routing --"));
 }
+
+#[tokio::test]
+async fn enforced_budget_blocks_in_active_mode() {
+    let yaml = format!(
+        "{}\nbudgets:\n  - {{ name: cap, window: day, metric: requests, limit: 1, mode: enforce, on_exceed: block }}\n",
+        include_str!("../../../router.example.yaml")
+    );
+    let cfg = krinolm_core::router_config::RouterConfig::from_yaml(&yaml).unwrap();
+    let seen = Seen::default();
+    let upstream = spawn(
+        Router::new()
+            .route("/v1/messages", post(fake_messages))
+            .with_state(seen.clone()),
+    )
+    .await;
+    let db = std::env::temp_dir().join(format!("krinolm-test-{}.db", uuid::Uuid::new_v4()));
+    let tracker =
+        Arc::new(krinolm_core::budget::BudgetTracker::new(&cfg, Default::default(), &db).unwrap());
+    let engine = krinolm_core::routing::Engine::new(cfg)
+        .unwrap()
+        .with_gate(tracker.clone());
+    let t = tracker.clone();
+    let store = Store::spawn_writer(&db)
+        .unwrap()
+        .with_observer(Arc::new(move |r| t.record(r)));
+    let pcfg = ProxyConfig {
+        upstream,
+        db_path: db.clone(),
+        mode: RoutingMode::Active,
+        ..Default::default()
+    };
+    let proxy = spawn(build_router(
+        AppState::new(pcfg, store, Some(engine)).unwrap(),
+    ))
+    .await;
+    let h = Harness {
+        proxy,
+        db,
+        seen,
+        client: reqwest::Client::new(),
+    };
+    let body = r#"{"model":"claude-sonnet-5-5","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}"#;
+
+    let first = h
+        .client
+        .post(format!("{}/v1/messages", h.proxy))
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    let _ = first.text().await;
+    h.rows(1).await;
+
+    let second = h
+        .client
+        .post(format!("{}/v1/messages", h.proxy))
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 400);
+    let err: Value = second.json().await.unwrap();
+    assert_eq!(err["error"]["type"], "invalid_request_error");
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("budget 'cap'") && msg.contains("1 of 1 requests"),
+        "{msg}"
+    );
+    assert_eq!(
+        h.seen.0.lock().unwrap().len(),
+        1,
+        "the blocked request never reaches upstream"
+    );
+    let rows = h.rows(2).await;
+    assert_eq!(rows[1]["error_type"], "budget_exceeded");
+    assert_eq!(
+        tracker.status()[0].used,
+        1.0,
+        "blocked requests do not count"
+    );
+}

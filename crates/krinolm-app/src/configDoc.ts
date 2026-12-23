@@ -56,8 +56,20 @@ export type ModelSpec = {
   fallback_to?: string[];
   price?: PriceSpec;
 };
+export type BudgetSpec = {
+  name?: string;
+  scope?: { model?: string; profile?: string; tier?: string };
+  window?: "day" | "week" | "month";
+  metric?: "cost_usd" | "requests";
+  limit?: number;
+  warn_at?: number[];
+  mode?: "soft" | "enforce";
+  on_exceed?: "downgrade" | "block";
+  downgrade_to?: string;
+};
 export type ConfigView = {
   default_profile?: string;
+  budgets?: BudgetSpec[];
   models: Record<string, ModelSpec>;
   families?: Record<string, number>;
   tiers: Record<string, Tier>;
@@ -311,6 +323,56 @@ export function modelUsers(view: ConfigView, model: string): string[] {
   for (const [name, m] of Object.entries(view.models))
     if (name !== model && (m?.fallback_to ?? []).includes(model)) out.push(`fallback of ${name}`);
   return out;
+}
+
+/** Appends a block-style map to a sequence (created if missing); `flowKeys` stay inline. */
+export function addSeqItem(doc: Document, path: Path, value: Record<string, unknown>, flowKeys: string[] = []) {
+  const node = doc.createNode(value) as YAMLMap;
+  node.flow = false;
+  for (const k of flowKeys) {
+    const child = node.get(k, true);
+    if (isSeq(child) || isMap(child)) child.flow = true;
+  }
+  const seq = doc.getIn(path, true);
+  if (isSeq(seq)) {
+    seq.items.push(node);
+    return;
+  }
+  doc.setIn(path, seqOf(doc, node));
+  // A new top-level section gets a blank line before it.
+  if (path.length === 1 && isMap(doc.contents)) {
+    const pair = doc.contents.items.find((p) => (p.key instanceof Scalar ? p.key.value : p.key) === path[0]);
+    if (pair) {
+      // setIn leaves a plain string key: make it a node so it can carry the blank line.
+      const key = pair.key instanceof Scalar ? pair.key : (doc.createNode(pair.key) as Scalar);
+      key.spaceBefore = true;
+      pair.key = key;
+    }
+  }
+}
+
+/** Sets one field of a budget's scope (flow map); an empty scope is removed. */
+export function setScope(doc: Document, index: number, key: "model" | "profile" | "tier", value: string | undefined) {
+  const path = ["budgets", index, "scope"];
+  if (value === undefined || value === "") {
+    if (doc.hasIn([...path, key])) doc.deleteIn([...path, key]);
+    const node = doc.getIn(path, true);
+    if (isMap(node) && node.items.length === 0) doc.deleteIn(path);
+    return;
+  }
+  if (!doc.hasIn(path)) {
+    const node = doc.createNode({}) as YAMLMap;
+    node.flow = true;
+    doc.setIn(path, node);
+  }
+  setValue(doc, [...path, key], value);
+}
+
+/** Replaces a flow list of numbers (an empty list is kept: it means "none"). */
+export function setNumbers(doc: Document, path: Path, values: number[]) {
+  const seq = doc.createNode(values) as YAMLSeq;
+  seq.flow = true;
+  doc.setIn(path, seq);
 }
 
 /** Profiles and rules that point at a tier (to warn before deleting it). */

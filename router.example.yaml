@@ -124,3 +124,26 @@ profiles:
   qualita:
     client_model_policy: honor
     default_tier: large
+
+# Budgets: limits on cost (USD) or number of requests per day, week or month
+# (local time), for this Mac's traffic. `soft` notifies (at each warn_at
+# fraction and at the limit); `enforce` also acts, in active mode:
+#   on_exceed: downgrade  new conversations go to `downgrade_to` (running ones
+#                         keep their model, so the cache is not rebuilt)
+#   on_exceed: block      requests in scope are refused until the window resets
+# Scope (all optional): model (the model that served the request), profile, tier.
+#
+# budgets:
+#   - name: opus-giornaliero
+#     scope: { model: claude-opus-5-5 }
+#     window: day
+#     limit: 20
+#     warn_at: [0.5, 0.8]
+#     mode: enforce
+#     on_exceed: downgrade
+#     downgrade_to: medium
+#   - name: tetto-mensile
+#     window: month
+#     limit: 150
+#     mode: enforce
+#     on_exceed: block

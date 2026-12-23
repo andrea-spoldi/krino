@@ -27,6 +27,20 @@ pub struct RunningServer {
 /// In active mode the engine is given access to the request log, so a
 /// conversation keeps its model across restarts.
 pub async fn start(cfg: ProxyConfig, engine: Option<Engine>) -> Result<RunningServer> {
+    start_with_budgets(cfg, engine, None).await
+}
+
+/// Like [`start`], with budgets: every logged request is counted, and in
+/// active mode enforced budgets can downgrade or block requests.
+pub async fn start_with_budgets(
+    cfg: ProxyConfig,
+    engine: Option<Engine>,
+    budgets: Option<std::sync::Arc<crate::budget::BudgetTracker>>,
+) -> Result<RunningServer> {
+    let engine = match (&budgets, engine) {
+        (Some(b), Some(e)) => Some(e.with_gate(b.clone())),
+        (_, e) => e,
+    };
     let engine = match (cfg.mode, engine) {
         (RoutingMode::Active, Some(e)) => {
             let ttl = e.config().session.ttl_minutes;
@@ -34,7 +48,10 @@ pub async fn start(cfg: ProxyConfig, engine: Option<Engine>) -> Result<RunningSe
         }
         (_, e) => e,
     };
-    let store = Store::spawn_writer(&cfg.db_path)?;
+    let mut store = Store::spawn_writer(&cfg.db_path)?;
+    if let Some(b) = budgets {
+        store = store.with_observer(std::sync::Arc::new(move |r| b.record(r)));
+    }
     let state = AppState::new(cfg.clone(), store, engine)?;
     let app = build_router(state.clone());
     let listener = tokio::net::TcpListener::bind(cfg.listen)

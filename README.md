@@ -131,6 +131,50 @@ router was turned on, stays on the model the client asked for (rule
 `conversation_in_progress`). In active mode, after a restart the router
 recovers the model of each recent conversation from the database.
 
+### Budgets
+
+`budgets` sets limits on what requests cost (USD, from the prices in the
+config) or on how many there are, per calendar `day`, `week` (Monday to
+Sunday) or `month`, in local time:
+
+```yaml
+budgets:
+  - name: opus-giornaliero
+    scope: { model: claude-opus-5-5 }   # optional: model served, profile, tier
+    window: day
+    limit: 20                           # USD (metric: cost_usd, the default)
+    warn_at: [0.5, 0.8]                 # notify at 50% and 80% (default 0.8)
+    mode: enforce                       # soft (default): notify only
+    on_exceed: downgrade                # or: block
+    downgrade_to: medium
+  - name: tetto-mensile
+    window: month
+    metric: requests                    # count requests instead of cost
+    limit: 3000
+```
+
+- Every budget notifies when a `warn_at` threshold is passed and when the limit
+  is reached, once per window: a warning line in `krino serve`'s log, a system
+  notification in the app.
+- `mode: enforce` also acts, in active mode only:
+  - `on_exceed: downgrade`: **new** conversations in scope go to
+    `downgrade_to`; conversations already running keep their model, because
+    switching would rebuild the prompt cache. An escalation that would land on
+    a model whose budget is used up does not happen. A "downgrade" never moves
+    a request to a bigger model or to one whose context window is too small.
+  - `on_exceed: block`: every request in scope is refused with a 400
+    `invalid_request_error` that names the budget, so Claude Code shows it
+    instead of retrying. Blocked requests are logged and do not count.
+- Counters are rebuilt from the log when the proxy starts and when the config
+  is reloaded, then updated with each request. A cost is known only when the
+  response ends, so the request that crosses a limit, and those already in
+  flight, still complete.
+- Budgets count the traffic that goes through this KrinoLM. They are a way to
+  keep an eye on spending and steer it, not a security control: a session
+  without `ANTHROPIC_BASE_URL` bypasses them, and costs are estimates (see
+  [Prices](#prices)). For hard limits use the provider's own spend limits.
+- `replay` does not simulate budgets.
+
 ### Trying out rules
 
 ```bash
@@ -331,6 +375,14 @@ numbers and highlighting:
 
 As with `replay`, `last_user_message` rules can only be replayed on requests
 recorded with "Log prompt text" on.
+
+**Budgets.** The Status screen shows each budget: how much is used in the
+current window, the state (OK, near the limit, used up, with an icon and a
+label), what happens at the limit and when the window resets. Rules → Form →
+Budgets edits them (limit, USD or requests, window, notification thresholds,
+scope, and what to do at the limit); YAML works too. When a threshold is
+passed the app shows a system notification. With the proxy stopped, or run
+outside the app, the Status screen counts from the log.
 
 **Rules in Git.** To share one configuration across a team, or to keep a
 history of it, set a repository in Settings → "Rules in Git" (URL, branch and

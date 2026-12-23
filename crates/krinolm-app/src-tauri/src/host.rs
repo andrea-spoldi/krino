@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use krinolm_core::budget::{BudgetEvent, BudgetStatus, BudgetTracker};
 use krinolm_core::config::{ProxyConfig, RoutingMode};
 use krinolm_core::events::RequestEvent;
 use krinolm_core::report::Pricing;
@@ -56,6 +57,8 @@ pub struct ProxyHost {
     state: Mutex<HostState>,
     /// Prices used to estimate the cost of live events.
     pricing: std::sync::RwLock<Pricing>,
+    /// Budgets of the proxy started by this app, while it runs.
+    budgets: std::sync::Mutex<Option<std::sync::Arc<BudgetTracker>>>,
 }
 
 impl Default for ProxyHost {
@@ -63,6 +66,7 @@ impl Default for ProxyHost {
         Self {
             state: Mutex::new(HostState::Stopped),
             pricing: std::sync::RwLock::new(build_pricing(None)),
+            budgets: std::sync::Mutex::new(None),
         }
     }
 }
@@ -189,17 +193,23 @@ impl ProxyHost {
         // In observe mode the config is only used for prices, so a broken
         // file must not stop the proxy.
         let rc = load_config(Path::new(&s.config_path));
+        let mut budgets = None;
         if let Ok(rc) = &rc {
             *self.pricing.write().expect("pricing lock") = build_pricing(Some(rc));
+            // Created even with no budgets, so adding some later only needs a reload.
+            let t = BudgetTracker::new(rc, build_pricing(Some(rc)), Path::new(&s.db_path))
+                .map_err(|e| format!("{e:#}"))?;
+            budgets = Some(std::sync::Arc::new(t));
         }
         let engine = match (s.mode, rc) {
             (crate::settings::AppMode::Observe, _) => None,
             (_, Ok(rc)) => build_engine(s, Some(rc))?,
             (_, Err(e)) => return Err(e),
         };
-        let server = server::start(cfg, engine)
+        let server = server::start_with_budgets(cfg, engine, budgets.clone())
             .await
             .map_err(|e| format!("{e:#}"))?;
+        *self.budgets.lock().expect("budgets lock") = budgets;
         Ok(HostState::Running {
             listen: server.addr.to_string(),
             server,
@@ -214,6 +224,7 @@ impl ProxyHost {
                     .stop(Duration::from_secs(5))
                     .await
                     .map_err(|e| format!("{e:#}"))?;
+                *self.budgets.lock().expect("budgets lock") = None;
             }
             ext @ HostState::External { .. } => {
                 *state = ext;
@@ -245,6 +256,9 @@ impl ProxyHost {
     pub async fn reload(&self, s: &AppSettings) -> Result<String, String> {
         let rc = load_config(Path::new(&s.config_path))?;
         *self.pricing.write().expect("pricing lock") = build_pricing(Some(&rc));
+        if let Some(b) = self.budgets.lock().expect("budgets lock").clone() {
+            b.reload(&rc, build_pricing(Some(&rc)));
+        }
         match &*self.state.lock().await {
             HostState::Running { server, .. } if server.mode != RoutingMode::Observe => {
                 server.reload_config(rc).map_err(|e| format!("{e:#}"))?;
@@ -255,6 +269,28 @@ impl ProxyHost {
             }
             _ => Ok("Config is valid; it will be used when the proxy starts.".into()),
         }
+    }
+
+    /// Thresholds crossed by the proxy started by this app.
+    pub fn subscribe_budgets(&self) -> Option<tokio::sync::broadcast::Receiver<BudgetEvent>> {
+        self.budgets
+            .lock()
+            .expect("budgets lock")
+            .as_ref()
+            .map(|b| b.subscribe())
+    }
+
+    /// Where each budget stands. With the proxy running in the app its live
+    /// counters; otherwise (stopped, or an external `krino serve`) counted
+    /// from the log.
+    pub fn budget_status(&self, s: &AppSettings) -> Result<Vec<BudgetStatus>, String> {
+        if let Some(b) = self.budgets.lock().expect("budgets lock").clone() {
+            return Ok(b.status());
+        }
+        let rc = load_config(Path::new(&s.config_path))?;
+        let t = BudgetTracker::new(&rc, build_pricing(Some(&rc)), Path::new(&s.db_path))
+            .map_err(|e| format!("{e:#}"))?;
+        Ok(t.status())
     }
 
     pub async fn is_running(&self) -> bool {

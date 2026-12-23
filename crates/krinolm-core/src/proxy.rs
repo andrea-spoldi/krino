@@ -282,6 +282,26 @@ async fn forward(State(state): State<AppState>, req: Request) -> Response {
         _ => None,
     };
     rec.routing_mode = decision.as_ref().map(|_| s.cfg.mode.as_str().to_string());
+
+    // An enforced budget refused the request (active mode only: in shadow
+    // mode the decision is just logged).
+    if active && is_messages {
+        if let Some(d) = decision
+            .as_ref()
+            .filter(|d| d.budget.as_deref().is_some_and(|b| b.starts_with("block:")))
+        {
+            rec.status = 400;
+            rec.total_ms = Some(started.elapsed().as_millis() as i64);
+            rec.usage.error_type = Some("budget_exceeded".into());
+            rec.usage.error_message = Some(d.reason.clone());
+            let message = d.reason.clone();
+            rec.features = feats;
+            rec.decision = decision;
+            log_line(&rec);
+            s.store.log(rec);
+            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message);
+        }
+    }
     let requested_model = feats
         .as_ref()
         .and_then(|f| f.model.clone())

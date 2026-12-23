@@ -6,6 +6,7 @@
 //! No routing decision is applied yet.
 
 pub mod adapt;
+pub mod budget;
 pub mod config;
 pub mod dashboard;
 pub mod events;

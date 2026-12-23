@@ -24,6 +24,9 @@ pub struct RouterConfig {
     pub profiles: BTreeMap<String, ProfileSpec>,
     #[serde(default)]
     pub session: SessionSpec,
+    /// Spending and usage limits (see `budget.rs`).
+    #[serde(default)]
+    pub budgets: Vec<BudgetSpec>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -202,6 +205,94 @@ pub struct SessionSpec {
     pub ttl_minutes: u64,
 }
 
+/// A spending or usage limit over a calendar window (local time).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetSpec {
+    pub name: String,
+    /// What the budget covers; empty = every /v1/messages request.
+    #[serde(default)]
+    pub scope: BudgetScope,
+    pub window: BudgetWindow,
+    #[serde(default)]
+    pub metric: BudgetMetric,
+    /// USD for `cost_usd`, a count for `requests`.
+    pub limit: f64,
+    /// Fractions of the limit that trigger a notification (default 0.8).
+    #[serde(default = "default_warn_at")]
+    pub warn_at: Vec<f64>,
+    #[serde(default)]
+    pub mode: BudgetMode,
+    /// Required with `mode: enforce`.
+    #[serde(default)]
+    pub on_exceed: Option<OnExceed>,
+    /// Tier for new conversations once the budget is used up (`on_exceed: downgrade`).
+    #[serde(default)]
+    pub downgrade_to: Option<String>,
+}
+
+fn default_warn_at() -> Vec<f64> {
+    vec![0.8]
+}
+
+/// All fields present must match (by model actually served, profile, tier).
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct BudgetScope {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub tier: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub enum BudgetWindow {
+    Day,
+    Week,
+    Month,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub enum BudgetMetric {
+    #[default]
+    CostUsd,
+    Requests,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub enum BudgetMode {
+    /// Notify only.
+    #[default]
+    Soft,
+    /// Notify and act (`on_exceed`), in active mode.
+    Enforce,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub enum OnExceed {
+    /// New conversations in scope go to `downgrade_to`; running ones keep their model.
+    Downgrade,
+    /// Every request in scope is refused until the window resets.
+    Block,
+}
+
+impl BudgetScope {
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none() && self.profile.is_none() && self.tier.is_none()
+    }
+}
+
 impl Default for SessionSpec {
     fn default() -> Self {
         Self {
@@ -303,6 +394,32 @@ impl RouterConfig {
                 unpriced.join(", ")
             ));
         }
+        for b in &self.budgets {
+            if b.mode == BudgetMode::Soft && b.on_exceed.is_some() {
+                w.push(format!(
+                    "budget '{}': 'on_exceed' has no effect with mode 'soft' (notifications only)",
+                    b.name
+                ));
+            }
+            if b.metric == BudgetMetric::CostUsd {
+                let in_scope: Vec<&str> = self
+                    .models
+                    .iter()
+                    .filter(|(name, m)| {
+                        m.price.is_none()
+                            && b.scope.model.as_deref().is_none_or(|s| s == name.as_str())
+                    })
+                    .map(|(n, _)| n.as_str())
+                    .collect();
+                if !in_scope.is_empty() {
+                    w.push(format!(
+                        "budget '{}': no price for {}, so their spending does not count towards it",
+                        b.name,
+                        in_scope.join(", ")
+                    ));
+                }
+            }
+        }
         for (pname, p) in &self.profiles {
             let n = p.rules.len();
             for (i, r) in p.rules.iter().enumerate() {
@@ -377,6 +494,7 @@ impl RouterConfig {
                 self.default_profile
             );
         }
+        self.validate_budgets()?;
         for (pname, p) in &self.profiles {
             if !self.tiers.contains_key(&p.default_tier) {
                 bail!(
@@ -394,6 +512,63 @@ impl RouterConfig {
                 }
             }
             p.compiled_rules()?;
+        }
+        Ok(())
+    }
+
+    fn validate_budgets(&self) -> Result<()> {
+        let mut seen = std::collections::BTreeSet::new();
+        for b in &self.budgets {
+            let n = b.name.trim();
+            if n.is_empty() {
+                bail!("every budget needs a 'name'");
+            }
+            if !seen.insert(n.to_string()) {
+                bail!("budget '{n}' is defined twice");
+            }
+            if !(b.limit.is_finite() && b.limit > 0.0) {
+                bail!("budget '{n}': 'limit' must be a number above 0");
+            }
+            if b.metric == BudgetMetric::Requests && b.limit.fract() != 0.0 {
+                bail!("budget '{n}': a 'requests' limit must be a whole number");
+            }
+            for w in &b.warn_at {
+                if !(*w > 0.0 && *w < 1.0) {
+                    bail!(
+                        "budget '{n}': warn_at values are fractions of the limit, between 0 and 1 (e.g. 0.8), got {w}"
+                    );
+                }
+            }
+            if let Some(m) = &b.scope.model {
+                if !self.models.contains_key(m) {
+                    bail!("budget '{n}': scope model '{m}' is not in 'models'");
+                }
+            }
+            if let Some(p) = &b.scope.profile {
+                if !self.profiles.contains_key(p) {
+                    bail!("budget '{n}': scope profile '{p}' is not in 'profiles'");
+                }
+            }
+            if let Some(t) = &b.scope.tier {
+                if !self.tiers.contains_key(t) {
+                    bail!("budget '{n}': scope tier '{t}' is not in 'tiers'");
+                }
+            }
+            match (b.mode, b.on_exceed, &b.downgrade_to) {
+                (BudgetMode::Enforce, None, _) => bail!(
+                    "budget '{n}': mode 'enforce' needs 'on_exceed: downgrade' (with 'downgrade_to: <tier>') or 'on_exceed: block'"
+                ),
+                (_, Some(OnExceed::Downgrade), None) => {
+                    bail!("budget '{n}': 'on_exceed: downgrade' needs 'downgrade_to: <tier>'")
+                }
+                (_, Some(OnExceed::Downgrade), Some(t)) if !self.tiers.contains_key(t) => {
+                    bail!("budget '{n}': downgrade_to '{t}' is not in 'tiers'")
+                }
+                (_, Some(OnExceed::Block), Some(_)) => {
+                    bail!("budget '{n}': 'downgrade_to' only applies to 'on_exceed: downgrade'")
+                }
+                _ => {}
+            }
         }
         Ok(())
     }
