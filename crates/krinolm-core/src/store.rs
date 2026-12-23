@@ -45,6 +45,8 @@ pub struct LogRecord {
     pub fallback: Option<String>,
     /// Upstream attempts made (1 without fallback).
     pub attempts: u32,
+    /// Provider that served the request when not Anthropic (e.g. "bedrock").
+    pub provider: Option<String>,
     pub usage: Usage,
 }
 
@@ -222,6 +224,7 @@ const ADDED_COLUMNS: &[(&str, &str)] = &[
     ("adaptations", "TEXT"),
     ("fallback", "TEXT"),
     ("attempts", "INTEGER"),
+    ("provider", "TEXT"),
 ];
 
 fn migrate(conn: &Connection) -> Result<()> {
@@ -265,8 +268,8 @@ pub fn insert(conn: &Connection, r: &LogRecord) -> Result<()> {
             response_model, message_id, input_tokens, output_tokens, cache_creation_tokens,
             cache_read_tokens, stop_reason, error_type, error_message,
             shadow_profile, shadow_rule, shadow_tier, shadow_model, shadow_thinking_budget, shadow_reason,
-            routing_mode, decision_effort, routed_model, adaptations, fallback, attempts
-        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41,?42,?43,?44,?45,?46,?47,?48,?49,?50)"#,
+            routing_mode, decision_effort, routed_model, adaptations, fallback, attempts, provider
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41,?42,?43,?44,?45,?46,?47,?48,?49,?50,?51)"#,
         params![
             r.id,
             r.ts_ms,
@@ -318,6 +321,7 @@ pub fn insert(conn: &Connection, r: &LogRecord) -> Result<()> {
             (!r.adaptations.is_empty()).then(|| r.adaptations.join(",")),
             r.fallback,
             (r.attempts > 0).then_some(r.attempts as i64),
+            r.provider,
         ],
     )?;
     Ok(())

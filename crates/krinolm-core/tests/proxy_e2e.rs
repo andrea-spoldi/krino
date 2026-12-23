@@ -888,3 +888,151 @@ async fn enforced_budget_blocks_in_active_mode() {
         "blocked requests do not count"
     );
 }
+
+/// Engine whose `large` tier is Opus served by a fake Bedrock at `bedrock`,
+/// and whose Anthropic Opus falls back to it.
+fn bedrock_engine(bedrock: &str, key_env: &str) -> krinolm_core::routing::Engine {
+    let base = include_str!("../../../router.example.yaml")
+        .replace(
+            "    fallback_to: [claude-sonnet-5-5]\n    price: { input: 4.00",
+            "    fallback_to: [claude-opus-5-5@bedrock]\n    price: { input: 4.00",
+        )
+        .replace(
+            "  large:        { model: claude-opus-5-5, effort: high }",
+            "  large:        { model: claude-opus-5-5@bedrock }",
+        );
+    let yaml = base.replace(
+        "\n\n# Ranks for requested models",
+        &format!(
+            "\n  claude-opus-5-5@bedrock:\n    provider: bedrock\n    upstream_model: anthropic.claude-opus-5-5\n    rank: 3\n    context_window: 1000000\n    max_output: 128000\n    thinking_modes: [adaptive]\n    forced_tool_choice: false\n    sampling_params: false\n    price: {{ input: 4.00, output: 20.00, cache_write: 5.00, cache_read: 0.20 }}\n\nproviders:\n  bedrock: {{ kind: bedrock_mantle, region: eu-central-1, auth: bearer_env, bearer_env: {key_env}, endpoint: \"{bedrock}\" }}\n\n# Ranks for requested models"
+        ),
+    );
+    let cfg = krinolm_core::router_config::RouterConfig::from_yaml(&yaml).unwrap();
+    krinolm_core::routing::Engine::new(cfg).unwrap()
+}
+
+async fn bedrock_harness(key_env: &str) -> (Harness, Seen) {
+    std::env::set_var(key_env, "bedrock-test-key");
+    let bedrock_seen = Seen::default();
+    let bedrock = spawn(
+        Router::new()
+            .route("/anthropic/v1/messages", post(fake_messages))
+            .with_state(bedrock_seen.clone()),
+    )
+    .await;
+    let h = harness_with(Some(bedrock_engine(&bedrock, key_env)), RoutingMode::Active).await;
+    (h, bedrock_seen)
+}
+
+fn provider_rows(db: &std::path::Path) -> Vec<(Option<String>, Option<String>, Option<String>)> {
+    let conn = Store::open(db).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT routed_model, response_model, provider FROM requests ORDER BY ts_ms, rowid",
+        )
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn routes_to_bedrock_with_its_own_credentials() {
+    let (h, bedrock_seen) = bedrock_harness("KRINOLM_E2E_BEDROCK_KEY_A").await;
+    let r = h
+        .client
+        .post(format!("{}/v1/messages?beta=true", h.proxy))
+        .header("x-api-key", "sk-ant-client-secret")
+        .header("anthropic-version", "2023-06-01")
+        .body(r#"{"model":"router/qualita","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-krinolm-model"], "claude-opus-5-5@bedrock");
+    let _ = r.text().await;
+
+    assert!(
+        h.seen.0.lock().unwrap().is_empty(),
+        "nothing went to Anthropic"
+    );
+    {
+        let seen = bedrock_seen.0.lock().unwrap();
+        let (headers, body) = &seen[0];
+        let body: Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(body["model"], "anthropic.claude-opus-5-5");
+        assert_eq!(headers["authorization"], "Bearer bedrock-test-key");
+        assert!(
+            headers.get("x-api-key").is_none(),
+            "the client's Anthropic key is not sent to Bedrock"
+        );
+        assert_eq!(headers["anthropic-version"], "2023-06-01");
+    }
+
+    h.rows(1).await;
+    let rows = provider_rows(&h.db);
+    assert_eq!(
+        rows[0],
+        (
+            Some("claude-opus-5-5@bedrock".into()),
+            Some("claude-opus-5-5@bedrock".into()),
+            Some("bedrock".into())
+        ),
+        "the catalog name is recorded, so prices and budgets find it"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_overload_falls_back_to_bedrock() {
+    let (h, bedrock_seen) = bedrock_harness("KRINOLM_E2E_BEDROCK_KEY_B").await;
+    let r = h
+        .client
+        .post(format!("{}/v1/messages", h.proxy))
+        .header("x-api-key", "sk-ant-client-secret")
+        // A conversation already in progress keeps the client's model:
+        // Anthropic Opus first, then the fallback to Opus on Bedrock.
+        .body(r#"{"model":"claude-opus-5-5","max_tokens":10,"overload_on":"claude-opus-5-5","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"},{"role":"user","content":"go on"}]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let _ = r.text().await;
+    assert_eq!(
+        h.seen.0.lock().unwrap().len(),
+        1,
+        "Anthropic answered 529 once"
+    );
+    assert_eq!(
+        bedrock_seen.0.lock().unwrap().len(),
+        1,
+        "then Bedrock served it"
+    );
+    h.rows(1).await;
+    assert_eq!(provider_rows(&h.db)[0].2.as_deref(), Some("bedrock"));
+}
+
+#[tokio::test]
+async fn missing_provider_credentials_are_reported_to_the_client() {
+    let bedrock = "http://127.0.0.1:9";
+    std::env::remove_var("KRINOLM_E2E_BEDROCK_KEY_MISSING");
+    let h = harness_with(
+        Some(bedrock_engine(bedrock, "KRINOLM_E2E_BEDROCK_KEY_MISSING")),
+        RoutingMode::Active,
+    )
+    .await;
+    let r = h
+        .client
+        .post(format!("{}/v1/messages", h.proxy))
+        .body(r#"{"model":"router/qualita","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 502);
+    let err: Value = r.json().await.unwrap();
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("KRINOLM_E2E_BEDROCK_KEY_MISSING is not set"),
+        "{msg}"
+    );
+}
