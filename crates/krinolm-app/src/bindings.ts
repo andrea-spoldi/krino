@@ -49,6 +49,8 @@ export const commands = {
 	/** Where each budget in router.yaml stands. */
 	budgetStatus: (options?: InvokeOptions) => __TAURI_INVOKE<BudgetStatus_Serialize[]>("budget_status", undefined, options),
 	setLoginItem: (enabled: boolean, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("set_login_item", { enabled }, options),
+	/** Sets light, dark or system appearance, saves it and applies it at once. */
+	setAppearance: (appearance: Appearance, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_appearance", { appearance }, options),
 	/**
 	 * Reads router.yaml from the configured Git repository. Nothing is written:
 	 * the frontend loads it into the editor, where it is validated and saved
@@ -126,6 +128,8 @@ export type AppSettings_Deserialize = {
 	confirm_quit?: boolean,
 	/**  Git repository to import router.yaml from and export it to. */
 	git?: GitSource_Deserialize,
+	/**  Light, dark or follow the system. Applied at once, not via save_settings. */
+	appearance?: Appearance,
 };
 
 export type AppSettings_Serialize = {
@@ -151,7 +155,12 @@ export type AppSettings_Serialize = {
 	confirm_quit: boolean,
 	/**  Git repository to import router.yaml from and export it to. */
 	git: GitSource_Serialize,
+	/**  Light, dark or follow the system. Applied at once, not via save_settings. */
+	appearance: Appearance,
 };
+
+/**  Window appearance. `System` follows macOS (light or dark). */
+export type Appearance = "system" | "light" | "dark";
 
 export type Breakdown = {
 	key: string,

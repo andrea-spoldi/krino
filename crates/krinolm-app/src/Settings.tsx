@@ -1,6 +1,7 @@
 import { createResource, createSignal, For, type JSX, Show } from "solid-js";
 import {
   type AppMode,
+  type Appearance,
   type AppSettings_Serialize as AppSettings,
   commands,
   type ProxyStatus_Serialize as ProxyStatus,
@@ -11,6 +12,12 @@ const MODES: { value: AppMode; label: string; help: string }[] = [
   { value: "observe", label: "Observe", help: "Forwards every request unchanged and logs it." },
   { value: "shadow", label: "Shadow", help: "Logs the model the router would choose, without applying it." },
   { value: "active", label: "Active", help: "Sends each new conversation to the model the rules choose." },
+];
+
+const APPEARANCES: { value: Appearance; label: string }[] = [
+  { value: "system", label: "System" },
+  { value: "light", label: "Light" },
+  { value: "dark", label: "Dark" },
 ];
 
 /** Settings edited on this page, to count unsaved changes. */
@@ -36,6 +43,8 @@ type Props = {
   status: ProxyStatus | null;
   busy: boolean;
   onChange: <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => void;
+  /** Applied immediately, outside the save bar. */
+  onAppearance: (a: Appearance) => void;
   onRevert: () => void;
   onSave: () => void;
 };
@@ -198,6 +207,26 @@ export default function Settings(props: Props) {
       </Group>
 
       <Group title="App" id="app">
+        <Row
+          label="Appearance"
+          hint={s().appearance === "system" ? "Follows macOS: light or dark." : "Applies immediately."}
+        >
+          <div class="segmented mode-picker" role="radiogroup" aria-label="Appearance">
+            <For each={APPEARANCES}>
+              {(a) => (
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={s().appearance === a.value}
+                  class={s().appearance === a.value ? "active" : ""}
+                  onClick={() => props.onAppearance(a.value)}
+                >
+                  {a.label}
+                </button>
+              )}
+            </For>
+          </div>
+        </Row>
         <LoginItem />
         <Row
           label="Ask before quitting"

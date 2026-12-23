@@ -289,6 +289,7 @@ async fn save_settings(
         let merged = AppSettings {
             recent_dirs: cur.recent_dirs.clone(),
             launch_model: cur.launch_model.clone(),
+            appearance: cur.appearance,
             ..settings
         };
         merged
@@ -458,6 +459,37 @@ fn set_login_item(app: AppHandle, enabled: bool) -> Result<bool, String> {
     al.is_enabled().map_err(|e| e.to_string())
 }
 
+/// Applies the appearance to the main window: the webview's
+/// `prefers-color-scheme` follows it, so the CSS needs no changes.
+pub(crate) fn apply_appearance(app: &AppHandle, appearance: settings::Appearance) {
+    if let Some(w) = app.get_webview_window("main") {
+        if let Err(e) = w.set_theme(appearance.theme()) {
+            tracing::warn!("cannot set the window theme: {e}");
+        }
+    }
+}
+
+/// Sets light, dark or system appearance, saves it and applies it at once.
+#[tauri::command]
+async fn set_appearance(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    appearance: settings::Appearance,
+) -> Result<(), String> {
+    {
+        let mut cur = state.settings.lock().await;
+        let next = AppSettings {
+            appearance,
+            ..cur.clone()
+        };
+        next.save(&state.settings_path)
+            .map_err(|e| format!("cannot save settings: {e:#}"))?;
+        *cur = next;
+    }
+    apply_appearance(&app, appearance);
+    Ok(())
+}
+
 /// Where each budget in router.yaml stands.
 #[tauri::command]
 async fn budget_status(
@@ -491,6 +523,7 @@ pub fn specta_builder() -> tauri_specta::Builder<Wry> {
         get_login_item,
         budget_status,
         set_login_item,
+        set_appearance,
         rules::git_import,
         rules::git_export
     ])
@@ -531,6 +564,7 @@ pub fn run() {
             let settings = AppSettings::load(&settings_path);
             let autostart = settings.autostart_proxy;
             let recent = settings.recent_dirs.clone();
+            let appearance = settings.appearance;
             app.manage(AppState {
                 host: ProxyHost::default(),
                 settings: Mutex::new(settings),
@@ -538,6 +572,7 @@ pub fn run() {
                 config_seen: std::sync::Mutex::new(None),
             });
             tray::create(app.handle(), &recent)?;
+            apply_appearance(app.handle(), appearance);
             // At login the app starts in the menu bar only; otherwise show the window.
             if !std::env::args().any(|a| a == HIDDEN_ARG) {
                 show_main_window(app.handle());

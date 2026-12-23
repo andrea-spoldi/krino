@@ -2,6 +2,7 @@ import { createResource, createSignal, Match, onCleanup, onMount, Show, Switch }
 import { listen } from "@tauri-apps/api/event";
 import {
   commands,
+  type Appearance,
   type AppSettings_Serialize as AppSettings,
   type Notice as BackendNotice,
   type ProfilesInfo,
@@ -132,6 +133,17 @@ export default function App() {
   const update = <K extends keyof AppSettings>(key: K, value: AppSettings[K]) =>
     setSettings((s) => (s ? { ...s, [key]: value } : s));
 
+  /** Applied and saved at once, so it never counts as an unsaved change. */
+  const changeAppearance = async (appearance: Appearance) => {
+    try {
+      await commands.setAppearance(appearance);
+      setSettings((s) => (s ? { ...s, appearance } : s));
+      setSaved((s) => (s ? { ...s, appearance } : s));
+    } catch (err) {
+      show({ kind: "error", text: String(err) });
+    }
+  };
+
   return (
     <div class="shell">
       <Sidebar
@@ -195,6 +207,7 @@ export default function App() {
               status={status()}
               busy={busy()}
               onChange={update}
+              onAppearance={changeAppearance}
               onRevert={() => setSettings(saved())}
               onSave={() =>
                 run(async () => {

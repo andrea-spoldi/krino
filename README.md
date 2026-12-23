@@ -299,6 +299,8 @@ requests are diverted (active), only traced (shadow) or left on the main line
 budget near or over its limit. In a narrow window the sidebar shows icons only.
 Settings are grouped (Routing, Proxy, Files, Claude Code, App, Rules in Git);
 changes collect in a bar at the bottom, with Revert and Save changes.
+Appearance (System, Light, Dark) and "Open at login" apply immediately; with
+System the app follows macOS light or dark mode.
 
 **Start at login and quitting.** In Settings, "Open KrinoLM at login" adds a
 login item (a LaunchAgent in `~/Library/LaunchAgents`) that starts the app in
