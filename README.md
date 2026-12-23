@@ -358,6 +358,16 @@ and (since Slice 2) launches Claude Code already connected to the proxy.
 Closing the window leaves the app and the proxy running; "Quit KrinoLM" stops
 both. Clicking the Dock icon brings the window back.
 
+A sidebar holds the pages (Status, Costs, Rules, with Settings at the bottom)
+and, always visible, the proxy: a small railway-switch mark shows whether
+requests are diverted (active), only traced (shadow) or left on the main line
+(observe), with the address and a Start/Stop button. A dot on Status flags a
+budget near or over its limit. In a narrow window the sidebar shows icons only.
+Settings are grouped (Routing, Proxy, Files, Claude Code, App, Rules in Git);
+changes collect in a bar at the bottom, with Revert and Save changes.
+Appearance (System, Light, Dark) and "Open at login" apply immediately; with
+System the app follows macOS light or dark mode.
+
 **Start at login and quitting.** In Settings, "Open KrinoLM at login" adds a
 login item (a LaunchAgent in `~/Library/LaunchAgents`) that starts the app in
 the menu bar, window hidden; it takes effect immediately and registers the copy
@@ -471,7 +481,7 @@ git's error message. Commits use your git identity (`user.name`,
 resets to the remote branch before every operation; your working copies are
 never touched.
 
-**Advanced settings.** In Settings, under "Advanced": how many attempts to make
+**Proxy settings.** In Settings, under "Proxy": how many attempts to make
 per request in active mode (first attempt, fallbacks and the retry with the
 original model; 1 turns them off) and the maximum request size, in MiB (64 by
 default). When you save, the proxy, if running, restarts with the new values.

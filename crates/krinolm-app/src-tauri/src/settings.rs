@@ -34,6 +34,27 @@ pub enum TerminalKind {
     Iterm2,
 }
 
+/// Window appearance. `System` follows macOS (light or dark).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    /// The theme to force on the window; `None` follows the system.
+    pub fn theme(self) -> Option<tauri::Theme> {
+        match self {
+            Appearance::System => None,
+            Appearance::Light => Some(tauri::Theme::Light),
+            Appearance::Dark => Some(tauri::Theme::Dark),
+        }
+    }
+}
+
 /// Which model a launched Claude Code session asks for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -72,6 +93,8 @@ pub struct AppSettings {
     pub confirm_quit: bool,
     /// Git repository to import router.yaml from and export it to.
     pub git: crate::gitsync::GitSource,
+    /// Light, dark or follow the system. Applied at once, not via save_settings.
+    pub appearance: Appearance,
 }
 
 pub fn krinolm_home() -> PathBuf {
@@ -103,6 +126,7 @@ impl Default for AppSettings {
                 branch: "main".into(),
                 path: "router.yaml".into(),
             },
+            appearance: Appearance::System,
         }
     }
 }
@@ -188,6 +212,9 @@ mod tests {
             ("main", "router.yaml")
         );
         assert!(!old.git.is_configured());
+        assert_eq!(old.appearance, Appearance::System);
+        assert_eq!(Appearance::System.theme(), None);
+        assert_eq!(Appearance::Dark.theme(), Some(tauri::Theme::Dark));
     }
 
     #[test]
