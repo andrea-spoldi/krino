@@ -1,4 +1,4 @@
-import { createSignal, Match, onCleanup, onMount, Show, Switch } from "solid-js";
+import { createResource, createSignal, Match, onCleanup, onMount, Show, Switch } from "solid-js";
 import { listen } from "@tauri-apps/api/event";
 import {
   commands,
@@ -14,13 +14,7 @@ import Launcher from "./Launcher";
 import Costs from "./Costs";
 import Rules from "./Rules";
 import Budgets from "./Budgets";
-
-const STATE_LABEL: Record<ProxyStatus["state"], string> = {
-  running: "Running",
-  stopped: "Stopped",
-  external: "External",
-  error: "Error",
-};
+import Sidebar, { type Page } from "./Sidebar";
 
 /** Requests kept in memory for the live table. */
 const MAX_ROWS = 500;
@@ -32,7 +26,7 @@ function errorText(e: unknown): string {
 }
 
 export default function App() {
-  const [page, setPage] = createSignal<"status" | "costs" | "rules" | "settings">("status");
+  const [page, setPage] = createSignal<Page>("status");
   const [configVersion, setConfigVersion] = createSignal(0);
   const [liveCount, setLiveCount] = createSignal(0);
   // Budgets refresh on their own events at once, and after traffic at most every few seconds.
@@ -47,6 +41,23 @@ export default function App() {
   };
   const [status, setStatus] = createSignal<ProxyStatus | null>(null);
   const [settings, setSettings] = createSignal<AppSettings | null>(null);
+  /** Settings as last loaded or saved, to tell unsaved edits apart. */
+  const [saved, setSaved] = createSignal<AppSettings | null>(null);
+  const loadSettings = (s: AppSettings) => {
+    setSettings(s);
+    setSaved(s);
+  };
+  // Worst budget level, flagged next to Status in the sidebar.
+  const [budgetLevel] = createResource(budgetTick, async () => {
+    try {
+      const list = await commands.budgetStatus();
+      if (list.some((b) => b.level === "exceeded")) return "exceeded" as const;
+      if (list.some((b) => b.level === "warning")) return "warning" as const;
+      return "ok" as const;
+    } catch {
+      return null;
+    }
+  });
   const [requests, setRequests] = createSignal<RequestEvent[]>([]);
   const [profiles, setProfiles] = createSignal<ProfilesInfo | null>(null);
   const refreshProfiles = async () => {
@@ -81,10 +92,10 @@ export default function App() {
         setConfigVersion((v) => v + 1);
         setBudgetTick((t) => t + 1);
       }),
-      listen<AppSettings>("settings-changed", (e) => setSettings(e.payload)),
+      listen<AppSettings>("settings-changed", (e) => loadSettings(e.payload)),
     ]);
     onCleanup(() => unlisteners.forEach((u) => u()));
-    setSettings(await commands.getSettings());
+    loadSettings(await commands.getSettings());
     setStatus(await commands.getStatus());
     refreshProfiles();
     try {
@@ -122,28 +133,17 @@ export default function App() {
     setSettings((s) => (s ? { ...s, [key]: value } : s));
 
   return (
-    <main>
-      <header>
-        <h1>KrinoLM</h1>
-        <Show when={status()}>
-          {(st) => <span class={`badge ${st().state}`}>{STATE_LABEL[st().state]}</span>}
-        </Show>
-        <nav>
-          <button class={`tab ${page() === "status" ? "active" : ""}`} onClick={() => setPage("status")}>
-            Status
-          </button>
-          <button class={`tab ${page() === "costs" ? "active" : ""}`} onClick={() => setPage("costs")}>
-            Costs
-          </button>
-          <button class={`tab ${page() === "rules" ? "active" : ""}`} onClick={() => setPage("rules")}>
-            Rules
-          </button>
-          <button class={`tab ${page() === "settings" ? "active" : ""}`} onClick={() => setPage("settings")}>
-            Settings
-          </button>
-        </nav>
-      </header>
-
+    <div class="shell">
+      <Sidebar
+        page={page()}
+        onNavigate={setPage}
+        status={status()}
+        busy={busy()}
+        budgetLevel={budgetLevel() ?? null}
+        onStart={() => run(commands.startProxy)}
+        onStop={() => run(commands.stopProxy)}
+      />
+      <main class="content">
       <Show when={notice()}>
         {(n) => (
           <p class={`notice ${n().kind}`} onClick={() => setNotice(null)}>
@@ -191,11 +191,15 @@ export default function App() {
           {(s) => (
             <Settings
               settings={s()}
+              saved={saved()}
+              status={status()}
               busy={busy()}
               onChange={update}
+              onRevert={() => setSettings(saved())}
               onSave={() =>
                 run(async () => {
                   const st = await commands.saveSettings(s());
+                  setSaved(s());
                   refreshProfiles();
                   return st;
                 }, "Settings saved.")
@@ -204,6 +208,7 @@ export default function App() {
           )}
         </Match>
       </Switch>
-    </main>
+      </main>
+    </div>
   );
 }
