@@ -27,6 +27,57 @@ pub struct RouterConfig {
     /// Spending and usage limits (see `budget.rs`).
     #[serde(default)]
     pub budgets: Vec<BudgetSpec>,
+    /// Upstreams other than Anthropic (see `providers.rs`).
+    #[serde(default)]
+    pub providers: BTreeMap<String, ProviderSpec>,
+}
+
+/// A provider serving Claude through the Messages API format.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderSpec {
+    pub kind: ProviderKind,
+    /// AWS region of the endpoint (`https://bedrock-mantle.<region>.api.aws`).
+    pub region: String,
+    #[serde(default)]
+    pub auth: ProviderAuth,
+    /// AWS CLI profile for `auth: aws_profile` (absent = the default chain).
+    #[serde(default)]
+    pub profile: Option<String>,
+    /// Environment variable holding a Bedrock API key, for `auth: bearer_env`.
+    #[serde(default)]
+    pub bearer_env: Option<String>,
+    /// Whether to pass the client's `anthropic-beta` header on.
+    #[serde(default)]
+    pub anthropic_beta: BetaPolicy,
+    /// Overrides the endpoint URL (private endpoints, tests).
+    #[serde(default)]
+    pub endpoint: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    /// Claude in Amazon Bedrock: Messages API at /anthropic/v1/messages.
+    BedrockMantle,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderAuth {
+    /// SigV4 with credentials from the AWS CLI (`aws configure export-credentials`).
+    #[default]
+    AwsProfile,
+    /// `Authorization: Bearer` with an Amazon Bedrock API key from an environment variable.
+    BearerEnv,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BetaPolicy {
+    #[default]
+    Forward,
+    Drop,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -56,6 +107,13 @@ pub struct ModelSpec {
     pub fallback_to: Vec<String>,
     #[serde(default)]
     pub price: Option<Price>,
+    /// Name of an entry in `providers`; absent = Anthropic (the proxy's upstream).
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// Model id sent to the provider (e.g. `anthropic.claude-opus-5-5` on
+    /// Bedrock). Required with `provider`.
+    #[serde(default)]
+    pub upstream_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -475,6 +533,7 @@ impl RouterConfig {
                 );
             }
         }
+        self.validate_providers()?;
         for (name, m) in &self.models {
             if m.thinking_modes.is_empty() {
                 bail!("model '{name}': 'thinking_modes' must list at least one mode");
@@ -512,6 +571,72 @@ impl RouterConfig {
                 }
             }
             p.compiled_rules()?;
+        }
+        Ok(())
+    }
+
+    fn validate_providers(&self) -> Result<()> {
+        let simple = |v: &str| {
+            !v.is_empty()
+                && v.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+        };
+        for (name, p) in &self.providers {
+            if name == "anthropic" {
+                bail!("provider name 'anthropic' is reserved: models without 'provider' already use Anthropic");
+            }
+            if !(simple(&p.region)
+                && p.region
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
+            {
+                bail!(
+                    "provider '{name}': '{}' is not an AWS region (e.g. eu-central-1)",
+                    p.region
+                );
+            }
+            match (p.auth, &p.bearer_env, &p.profile) {
+                (ProviderAuth::BearerEnv, None, _) => {
+                    bail!("provider '{name}': 'auth: bearer_env' needs 'bearer_env: <ENV_VAR>'")
+                }
+                (ProviderAuth::BearerEnv, Some(v), _)
+                    if !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        || v.is_empty() =>
+                {
+                    bail!("provider '{name}': '{v}' is not an environment variable name")
+                }
+                (ProviderAuth::BearerEnv, _, Some(_)) => {
+                    bail!("provider '{name}': 'profile' only applies to 'auth: aws_profile'")
+                }
+                (ProviderAuth::AwsProfile, Some(_), _) => {
+                    bail!("provider '{name}': 'bearer_env' only applies to 'auth: bearer_env'")
+                }
+                (ProviderAuth::AwsProfile, _, Some(pr)) if !simple(pr) || pr.starts_with('-') => {
+                    bail!("provider '{name}': '{pr}' is not a valid AWS profile name")
+                }
+                _ => {}
+            }
+            if let Some(e) = &p.endpoint {
+                let loopback =
+                    e.starts_with("http://127.0.0.1") || e.starts_with("http://localhost");
+                if !(e.starts_with("https://") || loopback) || e.ends_with('/') {
+                    bail!("provider '{name}': endpoint must be an https:// URL without a trailing slash");
+                }
+            }
+        }
+        for (name, m) in &self.models {
+            match (&m.provider, &m.upstream_model) {
+                (Some(p), _) if !self.providers.contains_key(p) => {
+                    bail!("model '{name}': provider '{p}' is not in 'providers'")
+                }
+                (Some(_), None) => bail!(
+                    "model '{name}': a model with 'provider' needs 'upstream_model' (e.g. anthropic.claude-opus-5-5)"
+                ),
+                (None, Some(_)) => {
+                    bail!("model '{name}': 'upstream_model' only applies to models with 'provider'")
+                }
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -689,6 +814,68 @@ profiles:
         assert!(
             RouterConfig::from_yaml(typo).is_err(),
             "typos in conditions must not be silently ignored"
+        );
+    }
+
+    #[test]
+    fn providers_are_validated() {
+        let base = include_str!("../../../router.example.yaml");
+        let with = |extra_model: &str, providers: &str| {
+            let y = base.replace(
+                "\n\n# Ranks for requested models",
+                &format!(
+                    "\n{extra_model}\n\nproviders:\n{providers}\n\n# Ranks for requested models"
+                ),
+            );
+            RouterConfig::from_yaml(&y)
+                .map(|_| ())
+                .map_err(|e| format!("{e:#}"))
+        };
+        let model = "  opus@bedrock: { provider: bedrock, upstream_model: anthropic.claude-opus-5-5, rank: 3, context_window: 1000000, max_output: 128000 }";
+        assert!(with(
+            model,
+            "  bedrock: { kind: bedrock_mantle, region: eu-central-1 }"
+        )
+        .is_ok());
+        assert!(with(model, "  bedrock: { kind: bedrock_mantle, region: eu-central-1, auth: bearer_env, bearer_env: AWS_BEARER_TOKEN_BEDROCK }").is_ok());
+        let err = with(
+            model,
+            "  other: { kind: bedrock_mantle, region: eu-central-1 }",
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("provider 'bedrock' is not in 'providers'"),
+            "{err}"
+        );
+        let err = with(
+            model,
+            "  bedrock: { kind: bedrock_mantle, region: \"eu central\" }",
+        )
+        .unwrap_err();
+        assert!(err.contains("not an AWS region"), "{err}");
+        let err = with(
+            model,
+            "  bedrock: { kind: bedrock_mantle, region: eu-central-1, auth: bearer_env }",
+        )
+        .unwrap_err();
+        assert!(err.contains("needs 'bearer_env"), "{err}");
+        let err = with(model, "  bedrock: { kind: bedrock_mantle, region: eu-central-1, endpoint: \"http://example.com\" }").unwrap_err();
+        assert!(err.contains("https://"), "{err}");
+        let no_id = "  opus@bedrock: { provider: bedrock, rank: 3, context_window: 1000000, max_output: 128000 }";
+        let err = with(
+            no_id,
+            "  bedrock: { kind: bedrock_mantle, region: eu-central-1 }",
+        )
+        .unwrap_err();
+        assert!(err.contains("needs 'upstream_model'"), "{err}");
+        let err = with(
+            model,
+            "  anthropic: { kind: bedrock_mantle, region: eu-central-1 }",
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("reserved") || err.contains("not in 'providers'"),
+            "{err}"
         );
     }
 }

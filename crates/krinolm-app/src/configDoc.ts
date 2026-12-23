@@ -55,6 +55,8 @@ export type ModelSpec = {
   sampling_params?: boolean;
   fallback_to?: string[];
   price?: PriceSpec;
+  provider?: string;
+  upstream_model?: string;
 };
 export type BudgetSpec = {
   name?: string;
@@ -70,6 +72,7 @@ export type BudgetSpec = {
 export type ConfigView = {
   default_profile?: string;
   budgets?: BudgetSpec[];
+  providers?: Record<string, { kind?: string; region?: string; auth?: string; profile?: string; bearer_env?: string }>;
   models: Record<string, ModelSpec>;
   families?: Record<string, number>;
   tiers: Record<string, Tier>;

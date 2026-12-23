@@ -62,7 +62,8 @@ export default function ModelsForm(props: Props) {
     <div class="models-form">
       <p class="muted small">
         The models the router may pick, what each accepts, and what it costs. Prices are USD per million tokens;
-        cache write is the 5-minute rate. A model without a price here uses the bundled price list.
+        cache write is the 5-minute rate. A model without a price here uses the bundled price list. Models served by
+        another provider (Amazon Bedrock) are marked "via"; providers are set in the YAML view.
       </p>
 
       <Index each={names()}>
@@ -188,6 +189,11 @@ function ModelCard(props: {
           rank
           <RankSelect value={s().rank} onChange={(v) => props.apply((d) => setValue(d, [...base(), "rank"], v))} />
         </label>
+        <Show when={props.spec.provider}>
+          <span class="tag shadow" title={`Sent to provider '${props.spec.provider}' as ${props.spec.upstream_model}`}>
+            via {props.spec.provider} · {props.spec.upstream_model}
+          </span>
+        </Show>
         <span class="muted small users">{props.users.length ? `used by ${props.users.join(", ")}` : "not used by any tier"}</span>
         <button class="icon" title="Delete model" onClick={props.onDelete}>
           ✕
