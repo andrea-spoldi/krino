@@ -46,6 +46,8 @@ export const commands = {
 	bundledPrices: (options?: InvokeOptions) => __TAURI_INVOKE<BundledPrice_Serialize[]>("bundled_prices", undefined, options),
 	/** Whether the app opens at login (a LaunchAgent pointing at this copy of the app). */
 	getLoginItem: (options?: InvokeOptions) => __TAURI_INVOKE<boolean>("get_login_item", undefined, options),
+	/** Where each budget in router.yaml stands. */
+	budgetStatus: (options?: InvokeOptions) => __TAURI_INVOKE<BudgetStatus_Serialize[]>("budget_status", undefined, options),
 	setLoginItem: (enabled: boolean, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("set_login_item", { enabled }, options),
 	/**
 	 * Reads router.yaml from the configured Git repository. Nothing is written:
@@ -167,6 +169,81 @@ export type Bucket = {
 	compared_cost_usd: number | null,
 	requested_cost_usd: number | null,
 };
+
+export type BudgetLevel = "ok" | 
+/**  At or above the lowest `warn_at` threshold. */
+"warning" | "exceeded";
+
+export type BudgetMetric = "cost_usd" | "requests";
+
+export type BudgetMode = 
+/**  Notify only. */
+"soft" | 
+/**  Notify and act (`on_exceed`), in active mode. */
+"enforce";
+
+/**  All fields present must match (by model actually served, profile, tier). */
+export type BudgetScope = BudgetScope_Serialize | BudgetScope_Deserialize;
+
+/**  All fields present must match (by model actually served, profile, tier). */
+export type BudgetScope_Deserialize = {
+	model?: string | null,
+	profile?: string | null,
+	tier?: string | null,
+};
+
+/**  All fields present must match (by model actually served, profile, tier). */
+export type BudgetScope_Serialize = {
+	model: string | null,
+	profile: string | null,
+	tier: string | null,
+};
+
+/**
+ *  Where a budget stands, for UIs and logs. Times are ms since the epoch
+ *  (f64, so the type also works for the app's TypeScript bindings).
+ */
+export type BudgetStatus = BudgetStatus_Serialize | BudgetStatus_Deserialize;
+
+/**
+ *  Where a budget stands, for UIs and logs. Times are ms since the epoch
+ *  (f64, so the type also works for the app's TypeScript bindings).
+ */
+export type BudgetStatus_Deserialize = {
+	name: string,
+	scope: BudgetScope_Deserialize,
+	window: BudgetWindow,
+	metric: BudgetMetric,
+	limit: number | null,
+	used: number | null,
+	window_start_ms: number | null,
+	window_end_ms: number | null,
+	mode: BudgetMode,
+	on_exceed?: OnExceed | null,
+	downgrade_to?: string | null,
+	level: BudgetLevel,
+};
+
+/**
+ *  Where a budget stands, for UIs and logs. Times are ms since the epoch
+ *  (f64, so the type also works for the app's TypeScript bindings).
+ */
+export type BudgetStatus_Serialize = {
+	name: string,
+	scope: BudgetScope_Serialize,
+	window: BudgetWindow,
+	metric: BudgetMetric,
+	limit: number | null,
+	used: number | null,
+	window_start_ms: number | null,
+	window_end_ms: number | null,
+	mode: BudgetMode,
+	on_exceed: OnExceed | null,
+	downgrade_to: string | null,
+	level: BudgetLevel,
+};
+
+export type BudgetWindow = "day" | "week" | "month";
 
 /**
  *  A price from the bundled price list (used for models without a `price`
@@ -408,6 +485,12 @@ export type Notice = {
 	ok: boolean,
 	message: string,
 };
+
+export type OnExceed = 
+/**  New conversations in scope go to `downgrade_to`; running ones keep their model. */
+"downgrade" | 
+/**  Every request in scope is refused until the window resets. */
+"block";
 
 /**  Router profiles available to the launcher. */
 export type ProfilesInfo = {

@@ -127,7 +127,11 @@ impl Store {
                     }
                 }
             })?;
-        Ok(StoreHandle { tx, events })
+        Ok(StoreHandle {
+            tx,
+            events,
+            observer: None,
+        })
     }
 }
 
@@ -169,10 +173,14 @@ impl crate::routing::SessionHistory for SqliteHistory {
     }
 }
 
+/// Called synchronously for every record logged (e.g. budget counters).
+pub type RecordObserver = std::sync::Arc<dyn Fn(&LogRecord) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct StoreHandle {
     tx: mpsc::UnboundedSender<LogRecord>,
     events: tokio::sync::broadcast::Sender<crate::events::RequestEvent>,
+    observer: Option<RecordObserver>,
 }
 
 impl StoreHandle {
@@ -182,7 +190,16 @@ impl StoreHandle {
         self.events.subscribe()
     }
 
+    /// Also hands every record to `observer` before it is written.
+    pub fn with_observer(mut self, observer: RecordObserver) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
     pub fn log(&self, rec: LogRecord) {
+        if let Some(o) = &self.observer {
+            o(&rec);
+        }
         // No subscribers is the normal case for the CLI: ignore the error.
         let _ = self.events.send(crate::events::RequestEvent::from(&rec));
         if self.tx.send(rec).is_err() {

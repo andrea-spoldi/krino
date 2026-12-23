@@ -11,6 +11,8 @@ type Props = {
   onReload: () => void;
   /** Launcher card, rendered below the requests. */
   launcher: JSX.Element;
+  /** Budgets card, rendered above the launcher. */
+  budgets: JSX.Element;
 };
 
 export default function Status(props: Props) {
@@ -181,6 +183,7 @@ export default function Status(props: Props) {
         </Show>
       </section>
 
+      {props.budgets}
       {props.launcher}
     </>
   );

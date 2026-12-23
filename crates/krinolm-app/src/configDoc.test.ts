@@ -10,6 +10,9 @@ import {
   renameModel,
   renameProfile,
   setList,
+  addSeqItem,
+  setScope,
+  setNumbers,
   setPrice,
   renameTier,
   setBound,
@@ -103,6 +106,33 @@ describe("models", () => {
     out = edit(out, (d) => setList(d, ["models", "claude-opus-5-5", "fallback_to"], []));
     const v = parse(out);
     expect(v.ok && v.view.models["claude-opus-5-5"].fallback_to).toBeUndefined();
+  });
+});
+
+describe("budgets", () => {
+  it("adds a budget at the end of the file and edits it in place", () => {
+    let out = edit(example, (d) =>
+      addSeqItem(d, ["budgets"], { name: "opus-day", window: "day", limit: 20, warn_at: [0.5, 0.8] }, ["warn_at"]),
+    );
+    expect(out).toContain(
+      "    default_tier: large\n\nbudgets:\n  - name: opus-day\n    window: day\n    limit: 20\n    warn_at: [ 0.5, 0.8 ]\n",
+    );
+    // The commented example at the end of the file is kept.
+    expect(out).toContain("#   - name: tetto-mensile");
+    out = edit(out, (d) => setScope(d, 0, "model", "claude-opus-5-5"));
+    expect(out).toContain("    scope: { model: claude-opus-5-5 }");
+    out = edit(out, (d) => setNumbers(d, ["budgets", 0, "warn_at"], []));
+    expect(out).toContain("    warn_at: []");
+    out = edit(out, (d) => setScope(d, 0, "model", undefined));
+    const v = parse(out);
+    expect(v.ok && v.view.budgets?.[0].scope).toBeUndefined();
+    // Every original line is still there, in order.
+    const lines = out.split("\n");
+    let k = 0;
+    for (const l of example.split("\n")) {
+      k = lines.indexOf(l, k);
+      expect(k).toBeGreaterThanOrEqual(0);
+    }
   });
 });
 

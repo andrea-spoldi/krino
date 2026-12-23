@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSignal, For, Index, Show } from "solid-js";
 import type { Document } from "yaml";
 import ModelsForm from "./ModelsForm";
+import BudgetsForm from "./BudgetsForm";
 import {
   addEntry,
   addRule,
@@ -54,7 +55,7 @@ export default function RuleForm(props: Props) {
   const modelNames = () => Object.keys(view()?.models ?? {});
 
   const [selected, setSelected] = createSignal<string>("");
-  const [section, setSection] = createSignal<"routing" | "models">("routing");
+  const [section, setSection] = createSignal<"routing" | "models" | "budgets">("routing");
   // Keep a valid selection when profiles are added, renamed or removed.
   createEffect(() => {
     const names = profileNames();
@@ -107,7 +108,13 @@ export default function RuleForm(props: Props) {
           <button class={section() === "models" ? "active" : ""} onClick={() => setSection("models")}>
             Models & prices
           </button>
+          <button class={section() === "budgets" ? "active" : ""} onClick={() => setSection("budgets")}>
+            Budgets
+          </button>
         </div>
+        <Show when={section() === "budgets"}>
+          <BudgetsForm view={view()!} apply={apply} />
+        </Show>
         <Show when={section() === "models"}>
           <ModelsForm view={view()!} apply={apply} onError={props.onError} />
         </Show>

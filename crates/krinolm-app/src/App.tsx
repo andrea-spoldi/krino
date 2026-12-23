@@ -13,6 +13,7 @@ import Settings from "./Settings";
 import Launcher from "./Launcher";
 import Costs from "./Costs";
 import Rules from "./Rules";
+import Budgets from "./Budgets";
 
 const STATE_LABEL: Record<ProxyStatus["state"], string> = {
   running: "Running",
@@ -34,6 +35,16 @@ export default function App() {
   const [page, setPage] = createSignal<"status" | "costs" | "rules" | "settings">("status");
   const [configVersion, setConfigVersion] = createSignal(0);
   const [liveCount, setLiveCount] = createSignal(0);
+  // Budgets refresh on their own events at once, and after traffic at most every few seconds.
+  const [budgetTick, setBudgetTick] = createSignal(0);
+  let budgetTimer: number | undefined;
+  const bumpBudgetsSoon = () => {
+    if (budgetTimer !== undefined) return;
+    budgetTimer = window.setTimeout(() => {
+      budgetTimer = undefined;
+      setBudgetTick((t) => t + 1);
+    }, 3000);
+  };
   const [status, setStatus] = createSignal<ProxyStatus | null>(null);
   const [settings, setSettings] = createSignal<AppSettings | null>(null);
   const [requests, setRequests] = createSignal<RequestEvent[]>([]);
@@ -61,11 +72,14 @@ export default function App() {
       listen<RequestEvent>("request", (e) => {
         setRequests((r) => [e.payload, ...r].slice(0, MAX_ROWS));
         setLiveCount((c) => c + 1);
+        bumpBudgetsSoon();
       }),
+      listen("budget", () => setBudgetTick((t) => t + 1)),
       listen<BackendNotice>("notice", (e) => {
         show({ kind: e.payload.ok ? "ok" : "error", text: e.payload.message });
         refreshProfiles();
         setConfigVersion((v) => v + 1);
+        setBudgetTick((t) => t + 1);
       }),
       listen<AppSettings>("settings-changed", (e) => setSettings(e.payload)),
     ]);
@@ -147,6 +161,7 @@ export default function App() {
             onStart={() => run(commands.startProxy)}
             onStop={() => run(commands.stopProxy)}
             onReload={reload}
+            budgets={<Budgets refresh={budgetTick()} onOpenRules={() => setPage("rules")} />}
             launcher={
               <Show when={settings()}>
                 {(s) => (

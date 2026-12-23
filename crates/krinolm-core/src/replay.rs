@@ -316,6 +316,7 @@ mod tests {
                 model: m.into(),
                 effort: None,
                 reason: String::new(),
+                budget: None,
             }),
             routing_mode: shadow.map(|_| "shadow".into()),
             features: Some(RequestFeatures {

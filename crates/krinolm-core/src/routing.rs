@@ -36,6 +36,30 @@ pub struct Decision {
     pub effort: Option<Effort>,
     /// Human-readable explanation, for logs.
     pub reason: String,
+    /// Set when a budget acted: "downgrade:<budget>" or "block:<budget>".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget: Option<String>,
+}
+
+/// What a budget says about a request about to be sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateVerdict {
+    Allow,
+    /// Use this tier instead (applied to new conversations only).
+    Downgrade {
+        budget: String,
+        tier: String,
+    },
+    /// Refuse the request; `message` is shown to the client.
+    Block {
+        budget: String,
+        message: String,
+    },
+}
+
+/// Consulted by the engine before a decision is final (see `budget.rs`).
+pub trait BudgetGate: Send + Sync {
+    fn verdict(&self, profile: &str, tier: &str, model: &str) -> GateVerdict;
 }
 
 /// Where the engine looks up the model a conversation was last routed to,
@@ -93,6 +117,7 @@ pub struct Engine {
     /// Survives config reloads: conversations keep their model.
     sessions: Mutex<HashMap<String, SessionState>>,
     history: Option<Box<dyn SessionHistory>>,
+    gate: Option<Arc<dyn BudgetGate>>,
 }
 
 /// What the rules picked before session handling.
@@ -111,6 +136,7 @@ impl Engine {
             compiled: RwLock::new(Arc::new(Compiled::build(cfg)?)),
             sessions: Mutex::new(HashMap::new()),
             history: None,
+            gate: None,
         })
     }
 
@@ -130,6 +156,61 @@ impl Engine {
     pub fn with_history(mut self, history: Box<dyn SessionHistory>) -> Self {
         self.history = Some(history);
         self
+    }
+
+    /// Lets enforced budgets downgrade or block requests.
+    pub fn with_gate(mut self, gate: Arc<dyn BudgetGate>) -> Self {
+        self.gate = Some(gate);
+        self
+    }
+
+    /// Applies enforced budgets to a pick. `fresh` is true when the pick
+    /// starts a conversation (or the profile is not sticky): only then may a
+    /// budget move it to another tier; a running conversation keeps its
+    /// model (switching would rebuild the cache) and can only be blocked.
+    fn gate(
+        &self,
+        c: &Compiled,
+        f: &RequestFeatures,
+        profile: &str,
+        mut pick: Pick,
+        fresh: bool,
+    ) -> (Pick, Option<String>) {
+        let Some(g) = &self.gate else {
+            return (pick, None);
+        };
+        let mut acted = None;
+        // A downgraded pick is checked again (another budget may block it).
+        for _ in 0..3 {
+            match g.verdict(profile, &pick.tier, &pick.model) {
+                GateVerdict::Allow => break,
+                GateVerdict::Block { budget, message } => {
+                    pick.reason = message;
+                    return (pick, Some(format!("block:{budget}")));
+                }
+                GateVerdict::Downgrade { budget, tier } => {
+                    let Some(t) = c.cfg.tiers.get(&tier) else {
+                        break;
+                    };
+                    let smaller = c.rank(&t.model) < c.rank(&pick.model);
+                    if !fresh || tier == pick.tier || !smaller || !c.fits(&t.model, f) {
+                        break;
+                    }
+                    pick = Pick {
+                        rule: format!("budget:{budget}"),
+                        reason: format!(
+                            "{}; budget '{budget}' used up: moved to tier '{tier}'",
+                            pick.reason
+                        ),
+                        tier,
+                        model: t.model.clone(),
+                        effort: t.effort,
+                    };
+                    acted = Some(format!("downgrade:{budget}"));
+                }
+            }
+        }
+        (pick, acted)
     }
 
     /// The config in use (a snapshot: a later reload does not change it).
@@ -190,13 +271,25 @@ impl Engine {
             c.cfg.rank_of(&requested)
         };
 
-        let keep = |rule: &str, reason: String| Decision {
-            profile: profile_name.clone(),
-            rule: rule.to_string(),
-            tier: "-".to_string(),
-            model: requested.clone(),
-            effort: None,
-            reason,
+        let in_progress = f.message_count > 1;
+        let keep = |rule: &str, reason: String| {
+            let pick = Pick {
+                rule: rule.to_string(),
+                tier: "-".to_string(),
+                model: requested.clone(),
+                effort: None,
+                reason,
+            };
+            let (p, budget) = self.gate(&c, f, &profile_name, pick, !in_progress);
+            Decision {
+                profile: profile_name.clone(),
+                rule: p.rule,
+                tier: p.tier,
+                model: p.model,
+                effort: p.effort,
+                reason: p.reason,
+                budget,
+            }
         };
 
         if !via_router_model {
@@ -260,18 +353,21 @@ impl Engine {
             }
         }
 
-        let decision = |p: Pick, note: &str| Decision {
+        let decision = |p: Pick, note: &str, budget: Option<String>| Decision {
             profile: profile_name.clone(),
             rule: p.rule,
             tier: p.tier,
             model: p.model,
             effort: p.effort,
             reason: format!("{note}{}", p.reason),
+            budget,
         };
 
         // 6. session
         let Some(raw_key) = f.session_key.as_ref().filter(|_| profile.spec.sticky) else {
-            return decision(pick, &note);
+            // Not sticky: every request is decided on its own.
+            let (p, budget) = self.gate(&c, f, &profile_name, pick, true);
+            return decision(p, &note, budget);
         };
         // Same opening message under two profiles = two conversations.
         let key = &format!("{profile_name}|{raw_key}");
@@ -283,7 +379,6 @@ impl Engine {
             .get(key)
             .filter(|s| now.duration_since(s.last_seen) < c.ttl)
             .cloned();
-        let in_progress = f.message_count > 1;
         if existing.is_none() && in_progress {
             if let Some(m) = self.history.as_ref().and_then(|h| h.last_model(raw_key)) {
                 note.push_str("session restored from log; ");
@@ -296,6 +391,7 @@ impl Engine {
             }
         }
 
+        let pinned = existing.clone();
         let result = match existing {
             Some(s) => {
                 // Only an explicit rule can move a session up: falling through
@@ -336,7 +432,45 @@ impl Engine {
             },
             None => pick,
         };
-        if commit {
+        // Budgets: a new conversation may be downgraded; an escalation that
+        // a budget would downgrade does not happen; anything may be blocked.
+        let fresh = pinned.is_none() && !result.rule.starts_with("conversation_in_progress");
+        let escalating = result.rule.starts_with("sticky:escalated:");
+        let (result, budget) = match (escalating, &pinned) {
+            (true, Some(s)) => {
+                let (p, b) = self.gate(&c, f, &profile_name, result, false);
+                let downgraded = self
+                    .gate
+                    .as_ref()
+                    .map(|g| {
+                        matches!(
+                            g.verdict(&profile_name, &p.tier, &p.model),
+                            GateVerdict::Downgrade { .. }
+                        )
+                    })
+                    .unwrap_or(false);
+                if downgraded && b.is_none() {
+                    (
+                        Pick {
+                            rule: "sticky".into(),
+                            reason: format!(
+                                "session pinned to '{}': escalation held back by a budget",
+                                s.model
+                            ),
+                            tier: s.tier.clone(),
+                            model: s.model.clone(),
+                            effort: s.effort,
+                        },
+                        None,
+                    )
+                } else {
+                    (p, b)
+                }
+            }
+            _ => self.gate(&c, f, &profile_name, result, fresh),
+        };
+        let blocked = budget.as_deref().is_some_and(|b| b.starts_with("block:"));
+        if commit && !blocked {
             sessions.insert(
                 key.to_string(),
                 SessionState {
@@ -347,7 +481,7 @@ impl Engine {
                 },
             );
         }
-        decision(result, &note)
+        decision(result, &note, budget)
     }
 }
 
@@ -599,6 +733,115 @@ mod tests {
         assert_eq!(
             (d.rule.as_str(), d.model.as_str()),
             ("conversation_in_progress", "claude-opus-5-5")
+        );
+    }
+
+    /// Budget gate whose verdicts per model can change during a test.
+    #[derive(Default)]
+    struct FakeGate(Mutex<HashMap<String, GateVerdict>>);
+    impl FakeGate {
+        fn set(&self, model: &str, v: GateVerdict) {
+            self.0.lock().unwrap().insert(model.into(), v);
+        }
+    }
+    impl BudgetGate for FakeGate {
+        fn verdict(&self, _: &str, _: &str, model: &str) -> GateVerdict {
+            self.0
+                .lock()
+                .unwrap()
+                .get(model)
+                .cloned()
+                .unwrap_or(GateVerdict::Allow)
+        }
+    }
+    fn down(tier: &str) -> GateVerdict {
+        GateVerdict::Downgrade {
+            budget: "b".into(),
+            tier: tier.into(),
+        }
+    }
+
+    #[test]
+    fn budget_downgrades_new_conversations_only() {
+        let gate = Arc::new(FakeGate::default());
+        let e = engine().with_gate(gate.clone());
+        // Running conversation started before the budget ran out.
+        let mut old = feats("router/risparmio", "c'è un bug");
+        old.session_key = Some("old".into());
+        assert_eq!(e.decide(&old).model, "claude-sonnet-5-5");
+
+        gate.set("claude-sonnet-5-5", down("small"));
+        let mut new = feats("router/risparmio", "c'è un bug");
+        new.session_key = Some("new".into());
+        let d = e.decide(&new);
+        assert_eq!(
+            (d.rule.as_str(), d.model.as_str()),
+            ("budget:b", "claude-haiku-5-5")
+        );
+        assert_eq!(d.budget.as_deref(), Some("downgrade:b"));
+        // The downgraded model is what the session remembers.
+        new.message_count = 3;
+        assert_eq!(e.decide(&new).model, "claude-haiku-5-5");
+
+        // The older conversation keeps its model: no cache rebuild.
+        old.message_count = 3;
+        let d = e.decide(&old);
+        assert_eq!(
+            (d.rule.as_str(), d.model.as_str(), d.budget.as_deref()),
+            ("sticky", "claude-sonnet-5-5", None)
+        );
+    }
+
+    #[test]
+    fn budget_holds_back_an_escalation() {
+        let gate = Arc::new(FakeGate::default());
+        let e = engine().with_gate(gate.clone());
+        let mut f = feats("router/risparmio", "spiega questo file");
+        f.session_key = Some("esc".into());
+        assert_eq!(e.decide(&f).model, "claude-haiku-5-5");
+        gate.set("claude-sonnet-5-5", down("small"));
+        f.message_count = 3;
+        f.texts.last_human = "c'è un bug nel parser".into();
+        let d = e.decide(&f);
+        assert_eq!(
+            (d.rule.as_str(), d.model.as_str()),
+            ("sticky", "claude-haiku-5-5")
+        );
+        assert!(d.reason.contains("held back"), "{}", d.reason);
+    }
+
+    #[test]
+    fn budget_block_refuses_and_does_not_pin_the_session() {
+        let gate = Arc::new(FakeGate::default());
+        let e = engine().with_gate(gate.clone());
+        gate.set(
+            "claude-haiku-5-5",
+            GateVerdict::Block {
+                budget: "cap".into(),
+                message: "used up".into(),
+            },
+        );
+        let mut f = feats("router/risparmio", "spiega questo file");
+        f.session_key = Some("blk".into());
+        let d = e.decide(&f);
+        assert_eq!(d.budget.as_deref(), Some("block:cap"));
+        assert_eq!(d.reason, "used up");
+        // Once allowed again, the conversation is decided as new.
+        gate.set("claude-haiku-5-5", GateVerdict::Allow);
+        let d = e.decide(&f);
+        assert_eq!((d.rule.as_str(), d.budget.as_deref()), ("default", None));
+    }
+
+    #[test]
+    fn budget_never_moves_a_request_up() {
+        let gate = Arc::new(FakeGate::default());
+        let e = engine().with_gate(gate.clone());
+        // A "downgrade" to a bigger model is ignored.
+        gate.set("claude-haiku-5-5", down("large"));
+        let d = e.decide(&feats("router/risparmio", "spiega"));
+        assert_eq!(
+            (d.model.as_str(), d.budget.as_deref()),
+            ("claude-haiku-5-5", None)
         );
     }
 

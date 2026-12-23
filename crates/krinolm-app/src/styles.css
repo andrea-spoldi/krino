@@ -301,3 +301,20 @@ details.advanced summary { cursor: pointer; font-weight: 600; font-size: 13px; c
 fieldset.git-settings { border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px 4px; margin: 10px 0; }
 fieldset.git-settings legend { font-size: 13px; font-weight: 600; padding: 0 4px; }
 fieldset.git-settings .form-row label { flex: 1; }
+
+/* ---- budgets ---- */
+.budget-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 12px; }
+.budget-head { display: flex; align-items: baseline; gap: 10px; }
+.budget-head .level { margin-left: auto; font-size: 12px; font-weight: 600; }
+.level.ok { color: var(--ok); }
+.level.warning { color: var(--warn); }
+.level.exceeded { color: var(--err); }
+.meter { height: 8px; border-radius: 4px; background: color-mix(in srgb, var(--muted) 18%, transparent); overflow: hidden; margin: 6px 0 4px; }
+.meter-fill { height: 100%; border-radius: 4px; background: var(--ok); }
+.budget-row.warning .meter-fill { background: var(--warn); }
+.budget-row.exceeded .meter-fill { background: var(--err); }
+.budget-foot { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.inline-inputs { display: flex; gap: 6px; }
+.inline-inputs input[type="number"] { width: 110px; }
+.budget { margin-bottom: 10px; }
+.budget .form-row { margin-top: 10px; }

@@ -44,6 +44,8 @@ pub(crate) fn mark_config_seen(state: &AppState, path: &str) {
 const STATUS_EVENT: &str = "proxy-status";
 const REQUEST_EVENT: &str = "request";
 const NOTICE_EVENT: &str = "notice";
+/// A budget crossed a threshold (payload: its new `BudgetStatus`).
+const BUDGET_EVENT: &str = "budget";
 const SETTINGS_EVENT: &str = "settings-changed";
 /// Recent folders kept in the settings.
 const MAX_RECENT_DIRS: usize = 8;
@@ -82,9 +84,50 @@ pub(crate) fn show_main_window(app: &AppHandle) {
 
 /// Starts the proxy and, if it runs in this process, forwards its live events
 /// (with cost estimates) to the window. The forwarder ends with the proxy.
+/// A system notification for a crossed budget threshold (plus the in-app notice).
+fn budget_notification(app: &AppHandle, ev: &krinolm_core::budget::BudgetEvent) {
+    use tauri_plugin_notification::NotificationExt;
+    let title = if ev.threshold >= 1.0 {
+        format!("Budget '{}' used up", ev.status.name)
+    } else {
+        format!(
+            "Budget '{}' at {:.0}%",
+            ev.status.name,
+            ev.threshold * 100.0
+        )
+    };
+    let body = ev.message();
+    if let Err(e) = app
+        .notification()
+        .builder()
+        .title(&title)
+        .body(&body)
+        .show()
+    {
+        tracing::warn!(error = %e, "cannot show the budget notification");
+    }
+    notify(app, ev.threshold < 1.0, body);
+}
+
 pub(crate) async fn start_and_forward(app: &AppHandle, s: &AppSettings) -> ProxyStatus {
     let state = app.state::<AppState>();
     let st = state.host.start(s).await;
+    if let Some(mut rx) = state.host.subscribe_budgets() {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            use tokio::sync::broadcast::error::RecvError;
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        budget_notification(&app, &ev);
+                        let _ = app.emit(BUDGET_EVENT, ev.status.clone());
+                    }
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        });
+    }
     if let Some(mut rx) = state.host.subscribe().await {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -415,6 +458,15 @@ fn set_login_item(app: AppHandle, enabled: bool) -> Result<bool, String> {
     al.is_enabled().map_err(|e| e.to_string())
 }
 
+/// Where each budget in router.yaml stands.
+#[tauri::command]
+async fn budget_status(
+    state: State<'_, AppState>,
+) -> Result<Vec<krinolm_core::budget::BudgetStatus>, String> {
+    let s = state.settings.lock().await.clone();
+    state.host.budget_status(&s)
+}
+
 /// Argument the login item passes: start in the menu bar, window hidden.
 const HIDDEN_ARG: &str = "--hidden";
 
@@ -437,6 +489,7 @@ pub fn specta_builder() -> tauri_specta::Builder<Wry> {
         rules::save_config,
         rules::bundled_prices,
         get_login_item,
+        budget_status,
         set_login_item,
         rules::git_import,
         rules::git_export
@@ -466,6 +519,7 @@ pub fn run() {
     let builder = specta_builder();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec![HIDDEN_ARG]),

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
+use krinolm_core::budget::BudgetTracker;
 use krinolm_core::config::RoutingMode;
 use krinolm_core::report::{self, Pricing};
 use krinolm_core::router_config::RouterConfig;
@@ -152,6 +153,7 @@ async fn main() -> Result<()> {
                 ..Default::default()
             };
             let reload_path = config.clone().filter(|_| mode != Mode::Observe);
+            let mut budgets = None;
             let engine = match (mode, config) {
                 (Mode::Observe, _) => None,
                 (_, Some(path)) => {
@@ -160,6 +162,16 @@ async fn main() -> Result<()> {
                         config = %path.display(), default_profile = %rc.default_profile,
                         mode = cfg.mode.as_str(), "routing enabled"
                     );
+                    if !rc.budgets.is_empty() {
+                        let t = BudgetTracker::new(&rc, config_pricing(&rc), &cfg.db_path)?;
+                        for b in t.status() {
+                            tracing::info!(
+                                budget = %b.name, used = b.used, limit = b.limit,
+                                mode = ?b.mode, level = ?b.level, "budget"
+                            );
+                        }
+                        budgets = Some(std::sync::Arc::new(t));
+                    }
                     Some(Engine::new(rc)?)
                 }
                 (_, None) => bail!("--mode {} needs --config <router.yaml>", cfg.mode.as_str()),
@@ -172,7 +184,7 @@ async fn main() -> Result<()> {
                 ),
                 PortState::Busy => bail!("{} is already in use by another program", cfg.listen),
             }
-            let srv = server::start(cfg.clone(), engine).await?;
+            let srv = server::start_with_budgets(cfg.clone(), engine, budgets.clone()).await?;
             tracing::info!(
                 listen = %srv.addr, upstream = %cfg.upstream, db = %cfg.db_path.display(),
                 log_prompts = cfg.log_prompts, mode = cfg.mode.as_str(), "KrinoLM listening"
@@ -181,7 +193,7 @@ async fn main() -> Result<()> {
                 "point Claude Code at it: export ANTHROPIC_BASE_URL=http://{}",
                 srv.addr
             );
-            wait_for_shutdown(&srv, reload_path.as_deref()).await?;
+            wait_for_shutdown(&srv, reload_path.as_deref(), budgets.as_deref()).await?;
             tracing::info!("shutting down");
             srv.stop(std::time::Duration::from_secs(5)).await?;
         }
@@ -290,6 +302,7 @@ async fn main() -> Result<()> {
 async fn wait_for_shutdown(
     srv: &server::RunningServer,
     config: Option<&std::path::Path>,
+    budgets: Option<&BudgetTracker>,
 ) -> Result<()> {
     #[cfg(unix)]
     {
@@ -299,7 +312,12 @@ async fn wait_for_shutdown(
             tokio::select! {
                 r = tokio::signal::ctrl_c() => return Ok(r?),
                 _ = hup.recv() => match config {
-                    Some(path) => match RouterConfig::load(path).and_then(|rc| srv.reload_config(rc)) {
+                    Some(path) => match RouterConfig::load(path).and_then(|rc| {
+                        if let Some(b) = budgets {
+                            b.reload(&rc, config_pricing(&rc));
+                        }
+                        srv.reload_config(rc)
+                    }) {
                         Ok(()) => tracing::info!(config = %path.display(), "router config reloaded"),
                         Err(e) => tracing::error!(error = %format!("{e:#}"), "reload failed; keeping the previous config"),
                     },
@@ -310,9 +328,16 @@ async fn wait_for_shutdown(
     }
     #[cfg(not(unix))]
     {
-        let _ = (srv, config);
+        let _ = (srv, config, budgets);
         Ok(tokio::signal::ctrl_c().await?)
     }
+}
+
+/// Prices declared in the router config (used to count budgets).
+fn config_pricing(rc: &RouterConfig) -> Pricing {
+    let mut p = Pricing::default();
+    p.merge_router_config(rc);
+    p
 }
 
 /// Start of the time window, in ms since the epoch (0 = everything).
